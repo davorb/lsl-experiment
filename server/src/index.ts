@@ -39,16 +39,29 @@ const server = http.createServer((req, res) => {
 
 const registry = new Registry();
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 2048 });
+const alive = new WeakSet<WebSocket>();
+
+// Evict half-open / backgrounded sockets so dropped clients don't eat player slots or hold Larry.
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!alive.has(ws)) { ws.terminate(); continue; }
+    alive.delete(ws);
+    ws.ping();
+  }
+}, 30_000).unref();
 
 function reply(ws: WebSocket, msg: ServerMessage): void {
   ws.send(JSON.stringify(msg));
 }
 
 wss.on('connection', (ws) => {
+  alive.add(ws);
+  ws.on('pong', () => alive.add(ws));
   let session: ReturnType<Registry['global']> = null;
   let playerId: string | null = null;
 
   ws.on('message', (data, isBinary) => {
+    alive.add(ws);
     if (isBinary) return;
     const msg = parseWith(ClientMessageSchema, data.toString());
     if (!msg) return; // unknown fields / bad shape: drop, never crash

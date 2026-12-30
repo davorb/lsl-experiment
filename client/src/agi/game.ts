@@ -53,6 +53,7 @@ export class AgiGame {
   private chatlog = el<HTMLDivElement>('div', { id: 'chatlog' });
   private cmdInput = el<HTMLInputElement>('input', { id: 'agi-cmd', placeholder: 'Type a command: look, open door, talk to bartender…', maxLength: 120, autocomplete: 'off' });
   private chatInput = el<HTMLInputElement>('input', { id: 'agi-chat', placeholder: 'Chat with your friends (Enter)', maxLength: 200, autocomplete: 'off' });
+  private claimBtn = el<HTMLButtonElement>('button', { type: 'button', textContent: '★ Drive Larry', className: 'claim', title: 'Take control of Larry to interact with doors and objects' });
   private pressed = new Set<string>();
   private lastDir = 0;
   private banner = el<HTMLDivElement>('div', { id: 'agi-banner' });
@@ -83,6 +84,7 @@ export class AgiGame {
     window.visualViewport?.addEventListener('resize', () => this.layout());
     window.addEventListener('keydown', (e) => this.keydown(e));
     window.addEventListener('keyup', (e) => this.keyup(e));
+    window.addEventListener('blur', () => { if (this.pressed.size) { this.pressed.clear(); this.sendDir(); } });
     app.canvas.addEventListener('pointerdown', (e) => this.click(e));
     (window as unknown as { __agi: unknown }).__agi = this; // for debugging in the console
     this.ready = true;
@@ -119,7 +121,9 @@ export class AgiGame {
     const mute = el<HTMLButtonElement>('button', { type: 'button', textContent: '♪ on', title: 'Toggle music' });
     mute.onclick = () => { this.synth.setMuted(!this.synth.muted); mute.textContent = this.synth.muted ? '♪ off' : '♪ on'; };
     mute.className = 'mute';
-    verbs.append(mute);
+    this.claimBtn.onclick = () => { if (this.modalId === null) this.net.send({ type: 'agi_claim' }); };
+    this.claimBtn.style.display = 'none';
+    verbs.append(this.claimBtn, mute);
     this.cmdInput.addEventListener('keydown', (e) => {
       e.stopPropagation();
       if (e.key === 'Enter') { this.sendCommand(this.cmdInput.value); this.cmdInput.value = ''; }
@@ -268,13 +272,19 @@ export class AgiGame {
     this.scene.setRoom(f.room);
     this.scene.update(f.objs, f.avatars, f.egoOwner);
     this.statusBar.style.visibility = f.statusLine ? 'visible' : 'hidden';
+    const isLarry = f.egoOwner === this.me;
     const owner = f.egoOwner ? this.names[f.egoOwner] ?? '' : '';
     this.statusBar.replaceChildren(
       el('span', { textContent: `Score: ${f.score} of ${f.maxScore}` }),
-      el('span', { className: 'who', textContent: owner ? `Larry: ${owner}${f.egoOwner === this.me ? ' (you)' : ''}` : '' }),
+      el('span', {
+        className: isLarry ? 'who driving' : 'who',
+        textContent: isLarry ? '★ You are Larry' : owner ? `Larry: ${owner} (you are a ghost)` : '',
+      }),
     );
+    this.claimBtn.style.display = !isLarry && f.egoOwner !== null ? '' : 'none';
+    this.claimBtn.disabled = this.modalId !== null;
     this.cmdInput.disabled = !f.accept || this.modalId !== null;
-    this.keys.style.display = !f.accept && this.modalId === null && f.egoOwner === this.me ? 'flex' : 'none';
+    this.keys.style.display = !f.accept && this.modalId === null ? 'flex' : 'none';
     this.renderRoster();
     this.renderMenus(f);
     this.renderTexts();
@@ -330,8 +340,10 @@ export class AgiGame {
 
   private renderRoster(): void {
     const owner = this.frame?.egoOwner ?? null;
-    const parts = Object.entries(this.names).map(([id, name]) => `${name}${id === this.me ? ' (you)' : ''}${id === owner ? ' ★ Larry' : ''}`);
-    this.roster.textContent = `In this game: ${parts.join(' · ') || '—'}. Type a command to take over Larry, or just walk around as yourself.`;
+    const entries = Object.entries(this.names);
+    const parts = entries.map(([id, name]) => `${name}${id === this.me ? ' (you)' : ''}${id === owner ? ' ★ Larry' : ''}`);
+    const hint = owner && owner !== this.me ? 'Only ★ Larry can walk through doors — click "★ Drive Larry" or type a command to take over.' : 'Type a command to act, or walk around with arrow keys / click.';
+    this.roster.textContent = `In this game (${entries.length}): ${parts.join(' · ') || '—'}. ${hint}`;
   }
 
   private renderMenus(f: AgiFrame): void {
@@ -388,6 +400,7 @@ export class AgiGame {
     this.modalId = mid;
     this.modalKind = modal.kind;
     this.cmdInput.disabled = true;
+    this.claimBtn.disabled = true;
     const box = this.modalBox;
     const ack = (value?: string | number) => this.net.send({ type: 'agi_ack', mid, value });
     box.replaceChildren();
@@ -446,6 +459,7 @@ export class AgiGame {
     this.modalKind = null;
     this.modalBox.style.display = 'none';
     this.modalBox.onclick = null;
+    this.claimBtn.disabled = false;
     this.cmdInput.disabled = !(this.frame?.accept ?? true);
     if (!this.cmdInput.disabled) this.cmdInput.focus();
   }

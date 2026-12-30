@@ -20,7 +20,7 @@ const PARALLAX_Y = 1.2 / H;
 const MOTES = 34;
 
 interface LightInfo { x: number; y: number; radius: number; rgb: [number, number, number]; power: number }
-interface Decor { shadow: Sprite; rim: Sprite; rimMatrix: ColorMatrixFilter }
+interface Decor { shadow: Sprite; rim: Sprite | null; rimMatrix: ColorMatrixFilter | null }
 interface Mote { s: Sprite; x: number; y: number; vx: number; vy: number; phase: number; base: number }
 
 interface Bubble { box: Container; until: number }
@@ -74,7 +74,7 @@ export class AgiScene {
     this.vignette.alpha = 0.3;
     this.vignette.eventMode = 'none';
     this.overlay.eventMode = 'none';
-    this.egoLabel = new Text({ text: '', style: { fontFamily: FONT, fontSize: 12, fill: 0xffffff, stroke: { color: 0x000000, width: 3 } }, resolution: DPR });
+    this.egoLabel = new Text({ text: '', style: { fontFamily: FONT, fontSize: 12, fontWeight: 'bold', fill: 0xffd86b, stroke: { color: 0x000000, width: 3 } }, resolution: DPR });
     this.egoLabel.anchor.set(0.5, 1);
     this.overlay.addChild(this.egoLabel);
     app.stage.addChild(this.root, this.vignette, this.overlay);
@@ -222,18 +222,23 @@ export class AgiScene {
 
   // ---- actor depth cues: ground shadow, rim light, perspective scale --------------------------------
 
-  private decorFor(key: string): Decor {
+  private decorFor(key: string, withRim: boolean): Decor {
     let d = this.decor.get(key);
     if (d) return d;
     const shadow = new Sprite(shadowTexture());
     shadow.anchor.set(0.5);
     shadow.eventMode = 'none';
-    const rimMatrix = new ColorMatrixFilter();
-    const rim = new Sprite();
-    rim.eventMode = 'none';
-    rim.filters = [rimMatrix];
-    rim.blendMode = 'add';
-    this.actorLayer.addChild(shadow, rim);
+    this.actorLayer.addChild(shadow);
+    let rim: Sprite | null = null;
+    let rimMatrix: ColorMatrixFilter | null = null;
+    if (withRim) {
+      rimMatrix = new ColorMatrixFilter();
+      rim = new Sprite();
+      rim.eventMode = 'none';
+      rim.filters = [rimMatrix];
+      rim.blendMode = 'add';
+      this.actorLayer.addChild(rim);
+    }
     d = { shadow, rim, rimMatrix };
     this.decor.set(key, d);
     return d;
@@ -243,8 +248,8 @@ export class AgiScene {
    * Place the decorations of one actor. (fx, fy) is the foot centre in logical pixels, w/h the sprite size,
    * z its draw order so the shadow/rim always sit just behind it.
    */
-  private dress(key: string, tex: Texture, fx: number, fy: number, w: number, h: number, scale: number, z: number): void {
-    const d = this.decorFor(key);
+  private dress(key: string, tex: Texture, fx: number, fy: number, w: number, h: number, scale: number, z: number, withRim = true): void {
+    const d = this.decorFor(key, withRim);
     // Strongest nearby light decides where the shadow falls and which side is rim lit.
     let best: LightInfo | null = null, bw = 0;
     for (const li of this.lightInfo) {
@@ -264,9 +269,10 @@ export class AgiScene {
     d.shadow.position.set(fx + ox, fy - 1 + oy);
     d.shadow.width = width;
     d.shadow.height = 5 + 2 * bw;
-    d.shadow.alpha = FLAT ? 0 : alpha;
+    d.shadow.alpha = FLAT ? 0 : (withRim ? alpha : alpha * 0.6);
     d.shadow.zIndex = z - 0.0004;
 
+    if (!d.rim || !d.rimMatrix) return;
     d.rim.visible = !FLAT && !!best && bw > 0.12;
     if (d.rim.visible && best) {
       const dx = best.x - fx, dy = best.y - (fy - h / 2);
@@ -334,7 +340,7 @@ export class AgiScene {
         this.egoNorm = ((o.x * 2 + w / 2) / W - 0.5) * 2;
         this.focusTarget = Math.max(0, Math.min(1, o.y / H));
         if (egoOwner) this.heads.set(egoOwner, head);
-        this.egoLabel.text = egoOwner ? this.names[egoOwner] ?? '' : '';
+        this.egoLabel.text = egoOwner ? `★ ${this.names[egoOwner] ?? ''}` : '';
         this.egoLabel.position.set(head.x * this.zoom, head.y * this.zoom - 2);
         this.egoLabel.visible = !!egoOwner;
       }
@@ -350,8 +356,9 @@ export class AgiScene {
       let e = this.avatarSprites.get(a.id);
       if (!e) {
         const sprite = new Sprite();
+        sprite.alpha = 0.6;
         this.actorLayer.addChild(sprite);
-        const label = new Text({ text: a.name, style: { fontFamily: FONT, fontSize: 12, fill: 0xd9e6ff, stroke: { color: 0x000000, width: 3 } }, resolution: DPR });
+        const label = new Text({ text: a.name, style: { fontFamily: FONT, fontSize: 11, fill: 0xaec4e8, stroke: { color: 0x000000, width: 3 } }, resolution: DPR });
         label.anchor.set(0.5, 1);
         this.overlay.addChild(label);
         e = { sprite, label };
@@ -366,14 +373,15 @@ export class AgiScene {
       e.sprite.position.set(a.x * 2 + w / 2, a.y + 1);
       e.sprite.zIndex = z;
       dressed.add(`a${a.id}`);
-      this.dress(`a${a.id}`, f.texture, a.x * 2 + w / 2, a.y + 1, w, h, scale, z);
+      // Skip the per-avatar ColorMatrixFilter rim pass so crowded rooms stay fast on mobile/WebGL.
+      this.dress(`a${a.id}`, f.texture, a.x * 2 + w / 2, a.y + 1, w, h, scale, z, false);
       e.label.text = a.name;
       const head = { x: a.x * 2 + w / 2, y: a.y + 1 - h * scale };
       this.heads.set(a.id, head);
       e.label.position.set(head.x * this.zoom, head.y * this.zoom - 2);
     }
     for (const [id, e] of this.avatarSprites) if (!live.has(id)) { e.sprite.destroy(); e.label.destroy(); this.avatarSprites.delete(id); }
-    for (const [key, d] of this.decor) if (!dressed.has(key)) { d.shadow.destroy(); d.rim.destroy(); this.decor.delete(key); }
+    for (const [key, d] of this.decor) if (!dressed.has(key)) { d.shadow.destroy(); d.rim?.destroy(); this.decor.delete(key); }
   }
 
   /** Native-pixel position hit test used for the cursor label; returns the object id under a point. */

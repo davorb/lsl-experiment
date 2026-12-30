@@ -51,6 +51,7 @@ button, input { font: inherit; color: inherit; }
 #agi-menubar .menu-items button:disabled { opacity: .4; }
 #agi-status { display: flex; justify-content: space-between; padding: 3px 10px; background: #e8e2d4; color: #111; font-weight: 700; font-size: 13px; border-radius: 3px; }
 #agi-status .who { font-weight: 400; color: #335; }
+#agi-status .who.driving { font-weight: 700; color: #7a4b00; }
 #agi-texts { position: absolute; inset: 0; pointer-events: none; font-family: ui-monospace, Menlo, monospace; font-weight: 700; overflow: hidden; }
 #agi-texts span { position: absolute; white-space: pre; }
 #agi-bar { display: flex; gap: 6px; justify-content: space-between; }
@@ -102,6 +103,8 @@ html, body { min-height: 100%; }
   #agi-verbs button { padding: 4px 8px; min-height: 32px; }
   #agi-inputs input { padding: 6px 8px; }
 }
+#agi-verbs .claim { background: #3b2c12; border-color: var(--accent); color: #ffd86b; font-weight: 700; }
+#agi-verbs .claim:hover { background: var(--accent); color: #1a1208; }
 #agi-verbs .mute { margin-left: auto; }
 @media (max-width: 700px) { #agi-verbs .mute { margin-left: 0; } }
 #agi.compact > #dialogue { position: static; max-height: 45vh; margin: 0; }

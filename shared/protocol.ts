@@ -63,6 +63,7 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('agi_key'), ascii: z.number().int(), scan: z.number().int() }).strict(),
   z.object({ type: z.literal('agi_ack'), mid: z.number().int(), value: z.union([z.string(), z.number()]).optional() }).strict(),
   z.object({ type: z.literal('agi_menu'), controller: z.number().int() }).strict(),
+  z.object({ type: z.literal('agi_claim') }).strict(),
 ]);
 void AgiAvatarSchema;
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;

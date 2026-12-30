@@ -6,7 +6,7 @@
 import { PIC_H, PIC_W, PicBuffers, drawPicture } from '../../../shared/agi/picture';
 import type { ParsedLogic } from '../../../shared/agi/logic';
 import { matchSaid, parseLine, type ParsedLine } from './parser';
-import { findPath, nearestWalkable, walkable, type Pt } from './pathfind';
+import { blockCrossed, findPath, inBlock, nearestWalkable, walkable, type BlockRect, type Pt } from './pathfind';
 import type { AgiResources } from './resources';
 
 export const DX = [0, 0, 1, 1, 1, 0, -1, -1, -1];
@@ -104,7 +104,7 @@ export class AgiInterp {
   menus: MenuDef[] = [];
   textFg = 15;
   textBg = 0;
-  block: { x1: number; y1: number; x2: number; y2: number } | null = null;
+  block: BlockRect | null = null;
   soundQueue: (number | null)[] = [];
   sound: { n: number; flag: number; endsAt: number } | null = null;
   nowMs = 0;
@@ -127,7 +127,7 @@ export class AgiInterp {
   private keyHit = false;
   private line: ParsedLine | null = null;
   private lineText = '';
-  private pendingLine: string | null = null;
+  private pendingLines: string[] = [];
   private lastMenuTitle = -1;
   private cycleNo = 0;
   private lastClockMs = 0;
@@ -163,6 +163,11 @@ export class AgiInterp {
     this.sound = null;
     this.keyMap.clear();
     this.scanStart.clear();
+    this.pendingLines = [];
+    this.controllers.clear();
+    this.walkTarget = null;
+    this.walkPath = null;
+    this.push = null;
     this.vars[10] = 2; // animation interval
     this.vars[22] = 1; // sound type
     this.vars[23] = 15; // volume
@@ -184,7 +189,8 @@ export class AgiInterp {
 
   /** Queue a typed command; it is parsed at the start of the next cycle. */
   enterCommand(text: string): void {
-    if (this.acceptInput) this.pendingLine = text;
+    if (!this.acceptInput) return;
+    if (this.pendingLines.length < 2) this.pendingLines.push(text);
   }
   pressController(c: number): void {
     this.controllers.add(c);
@@ -203,24 +209,46 @@ export class AgiInterp {
     this.walkPath = null;
     this.walkStuck = 0;
     this.walkRetries = 0;
-    if (t) this.push = null;
+    this.push = null;
     if (t && this.playerControl) this.vars[6] = 0;
   }
 
-  private planOpts(w: number, h: number, ignoreHorizon = false) {
-    return { pri: this.pic.priority, w, h, horizon: this.horizon, ignoreHorizon, block: this.block };
+  private planOpts(w: number, h: number, ignoreHorizon = false, from?: Pt) {
+    const blockMode = this.block && from ? (inBlock(this.block, Math.round(from.x), Math.round(from.y), w) ? 'inside' as const : 'outside' as const) : undefined;
+    return { pri: this.pic.priority, w, h, horizon: this.horizon, ignoreHorizon, block: this.block, blockMode };
   }
   isWalkable(w: number, h: number, x: number, y: number): boolean {
     return walkable(this.planOpts(w, h), x, y);
   }
+  /** True when placing a sprite of width `w` at (x, y) does not collide with any solid drawn object (other than `skipIdx`). */
+  isClearOfObjs(x: number, y: number, w: number, skipIdx = 0): boolean {
+    for (let j = 0; j < this.objs.length; j++) {
+      if (j === skipIdx) continue;
+      const q = this.objs[j]!;
+      if (!q.animated || !q.drawn || q.ignoreObjs) continue;
+      if (x <= q.x + this.celW(q) && x + w >= q.x && y === q.y) return false;
+    }
+    return true;
+  }
   /** The walkable position nearest to p for a sprite of this size (p itself if already valid). */
-  snapWalkable(w: number, h: number, p: Pt): Pt {
-    return nearestWalkable(this.planOpts(w, h), p) ?? p;
+  snapWalkable(w: number, h: number, p: Pt, opts?: { clearObjs?: boolean; from?: Pt }): Pt | null {
+    const check = opts?.clearObjs ? (x: number, y: number) => this.isClearOfObjs(x, y, w, 0) : undefined;
+    return nearestWalkable(this.planOpts(w, h, false, opts?.from), p, check);
+  }
+  /** True if `to` can be reached from `from` via valid walkable cells (never teleport across walls/barriers). */
+  isReachable(w: number, h: number, from: Pt, to: Pt, ignoreHorizon = false): boolean {
+    const dx = Math.round(from.x) - Math.round(to.x);
+    const dy = Math.round(from.y) - Math.round(to.y);
+    if (dx * dx + dy * dy <= 4) return true;
+    const path = this.plan(w, h, from, to, ignoreHorizon);
+    if (!path.length) return false;
+    const end = path[path.length - 1]!;
+    return (end.x - Math.round(to.x)) ** 2 + (end.y - Math.round(to.y)) ** 2 <= 9;
   }
 
   /** Plan a path for a sprite of the given size (used for the other players' avatars too). */
   plan(w: number, h: number, from: Pt, to: Pt, ignoreHorizon = false): Pt[] {
-    return findPath({ pri: this.pic.priority, w, h, horizon: this.horizon, ignoreHorizon, block: this.block }, from, to);
+    return findPath(this.planOpts(w, h, ignoreHorizon, from), from, to);
   }
 
   /** Direction from arrow keys (0 = stop). Only applies while the player is in control. */
@@ -241,9 +269,8 @@ export class AgiInterp {
       try { this.newRoom(n); } catch (e) { if (!(e instanceof NewRoomSignal)) throw e; }
     }
     // Input line -> flags/word ids.
-    if (this.pendingLine !== null) {
-      const text = this.pendingLine;
-      this.pendingLine = null;
+    if (this.pendingLines.length > 0) {
+      const text = this.pendingLines.shift()!;
       this.line = parseLine(text, this.res.vocab);
       this.lineText = text;
       this.vars[9] = this.line.unknown;
@@ -659,7 +686,7 @@ export class AgiInterp {
       case 129: return this.showObj(a[0]!);
       case 130: v[a[2]!] = a[0]! + Math.floor(this.rng() * (a[1]! - a[0]! + 1)); return;
       case 131: this.playerControl = false; return;
-      case 132: this.playerControl = true; return;
+      case 132: { this.playerControl = true; if (this.objs[0]!.motion !== 'normal') this.objs[0]!.motion = 'normal'; return; }
       case 133: return; // obj.status.v
       case 134: this.quitRequested = true; return { modal: { kind: 'message', text: 'Thanks for playing. The game will restart.' }, then: () => { this.reset(); throw new GameRestart(); } };
       case 135: return; // show.mem
@@ -718,7 +745,25 @@ export class AgiInterp {
     this.scanStart.clear();
     for (let i = 1; i < this.objs.length; i++) { this.objs[i]!.animated = false; this.objs[i]!.drawn = false; }
     const ego = this.objs[0]!;
+    // Per Sierra AGI v2 new.room: reset ego flags/motion/steps while keeping view, loop, cel, and position.
     ego.drawn = false;
+    ego.updating = true;
+    ego.cycling = true;
+    ego.cycleType = 'normal';
+    ego.motion = 'normal';
+    ego.dir = 0;
+    ego.stepSize = 1;
+    ego.stepTime = 1;
+    ego.stepCount = 0;
+    ego.cycleTime = 1;
+    ego.cycleCount = 0;
+    ego.fixedPri = false;
+    ego.fixLoop = false;
+    ego.ignoreHorizon = false;
+    ego.ignoreObjs = false;
+    ego.ignoreBlocks = false;
+    ego.surface = 'any';
+    this.playerControl = true;
     this.block = null;
     this.horizon = 36;
     this.texts = [];
@@ -727,6 +772,8 @@ export class AgiInterp {
     this.vars[0] = n;
     this.vars[4] = 0;
     this.vars[5] = 0;
+    this.vars[6] = 0;
+    this.vars[9] = 0;
     this.vars[16] = ego.view;
     // Ego enters from the opposite edge it left through.
     const w = this.celW(ego);
@@ -737,8 +784,12 @@ export class AgiInterp {
       case 4: ego.x = PIC_W - w; break;
     }
     this.vars[2] = 0;
+    this.flags[2] = 0;
+    this.flags[4] = 0;
     this.flags[5] = 1;
+    this.line = null;
     this.walkTarget = null;
+    this.walkPath = null;
     this.push = null;
     this.picVersion++;
     throw new NewRoomSignal();
@@ -851,8 +902,7 @@ export class AgiInterp {
       }
     }
     if (!blocked && this.block && !o.ignoreBlocks) {
-      const b = this.block;
-      if (nx < b.x1 || nx + w - 1 > b.x2 || ny < b.y1 || ny > b.y2) blocked = true;
+      if (blockCrossed(this.block, o.x, o.y, nx, ny, w)) blocked = true;
     }
     if (!blocked) { o.x = nx; o.y = ny; }
     return { border };
@@ -1005,6 +1055,7 @@ export class AgiInterp {
     return JSON.stringify({
       vars: [...this.vars], flags: [...this.flags], strings: this.strings, objs: this.objs, items: this.items,
       picOps: this.picOps, horizon: this.horizon, playerControl: this.playerControl, statusLine: this.statusLine,
+      block: this.block,
     });
   }
 
@@ -1018,6 +1069,12 @@ export class AgiInterp {
     this.horizon = d.horizon;
     this.playerControl = d.playerControl;
     this.statusLine = d.statusLine;
+    this.block = d.block ?? null;
+    this.walkTarget = null;
+    this.walkPath = null;
+    this.push = null;
+    this.pendingLines = [];
+    this.controllers.clear();
     this.pic.clear();
     this.picOps = [];
     for (const op of d.picOps as PicOp[]) {
