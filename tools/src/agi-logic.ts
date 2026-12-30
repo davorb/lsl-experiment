@@ -1,10 +1,9 @@
 // Read-only AGI logic disassembler: an authoring aid for finding which message belongs to which
 // object/verb and where objects are placed. It does not execute anything.
 import fs from 'node:fs';
-import path from 'node:path';
+import { ACTION_ARGC, parseWords } from '../../shared/agi/logic';
+import { findGameFile } from './agi';
 
-// Argument counts for AGI v2 action commands, indexed by opcode.
-const ARGS = [0,1,1,2,2,2,2,2,2,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,1,1,0,1,1,1,1,0,1,1,3,3,3,3,2,2,2,2,1,1,2,2,2,2,2,2,2,2,2,1,2,1,1,1,1,1,1,1,1,1,1,1,3,1,1,1,2,1,2,2,1,1,2,2,5,5,3,1,1,2,2,1,1,4,0,1,1,1,2,2,2,1,2,0,1,1,3,3,3,0,0,1,2,1,3,0,0,2,5,2,1,2,0,0,3,7,7,0,0,0,0,0,1,3,0,0,1,1,0,0,0,0,0,0,0,1,1,1,0,0,3,3,0,3,4,4,1,5,2,1,2,0,1,1,0,1,0,0,2,2,2,2,0];
 const NAMES: Record<number, string> = {
   1: 'increment', 2: 'decrement', 3: 'assignn', 4: 'assignv', 5: 'addn', 6: 'addv', 7: 'subn', 8: 'subv', 12: 'set', 13: 'reset', 14: 'toggle',
   18: 'new.room', 19: 'new.room.v', 22: 'call', 24: 'load.pic', 25: 'draw.pic', 30: 'load.view', 33: 'animate.obj', 35: 'draw', 36: 'erase',
@@ -20,26 +19,49 @@ const TESTS: Record<number, [string, number]> = {
 
 export function loadWords(dir: string): Map<number, string> {
   const m = new Map<number, string>();
-  const f = path.join(dir, 'WORDS.TOK');
-  if (!fs.existsSync(f)) return m;
-  const b = fs.readFileSync(f);
-  let p = 52;
-  let prev = '';
-  while (p < b.length - 2) {
-    const keep = b[p++]!;
-    let w = prev.slice(0, keep);
-    for (;;) {
-      const c = b[p++]!;
-      w += String.fromCharCode((c & 0x7f) ^ 0x7f);
-      if (c & 0x80) break;
-      if (p >= b.length) return m;
-    }
-    const id = (b[p]! << 8) | b[p + 1]!;
-    p += 2;
-    prev = w;
-    if (!m.has(id)) m.set(id, w);
-  }
+  const f = findGameFile(dir, 'WORDS.TOK');
+  if (!f) return m;
+  const vocab = parseWords(fs.readFileSync(f));
+  for (const [w, id] of vocab.words) if (!m.has(id)) m.set(id, w);
   return m;
+}
+
+/** Decode an AGI 0xff condition block with proper 0xfc (A || B) bracketing. */
+function decodeConds(b: Buffer, start: number, words: Map<number, string>): { expr: string; next: number } | { error: string } {
+  let p = start;
+  const top: string[] = [];
+  let orGroup: string[] | null = null;
+  let neg = false;
+  for (;;) {
+    const t = b[p++]!;
+    if (t === 0xff) break;
+    if (t === 0xfd) { neg = true; continue; }
+    if (t === 0xfc) {
+      if (orGroup === null) orGroup = [];
+      else { top.push(`(${orGroup.join(' || ')})`); orGroup = null; }
+      continue;
+    }
+    let atom: string;
+    if (t === 14) {
+      const n = b[p++]!;
+      const ws: string[] = [];
+      for (let i = 0; i < n; i++) {
+        const id = b.readUInt16LE(p); p += 2;
+        ws.push(id === 9999 ? '*' : id === 1 ? 'any' : (words.get(id) ?? `#${id}`));
+      }
+      atom = `${neg ? '!' : ''}said(${ws.join(' ')})`;
+    } else {
+      const d = TESTS[t];
+      if (!d) return { error: `?? bad test ${t} at ${p - 1}` };
+      const a = Array.from(b.subarray(p, p + d[1]));
+      p += d[1];
+      atom = `${neg ? '!' : ''}${d[0]}(${a.join(',')})`;
+    }
+    (orGroup ?? top).push(atom);
+    neg = false;
+  }
+  if (orGroup !== null) top.push(`(${orGroup.join(' || ')})`);
+  return { expr: top.join(' && '), next: p };
 }
 
 export interface Disasm { lines: string[]; ok: boolean }
@@ -56,37 +78,19 @@ export function disassemble(b: Buffer, words: Map<number, string>, msgs: Record<
     const at = p;
     const op = b[p++]!;
     if (op === 0xff) {
-      const conds: string[] = [];
-      let neg = false;
-      for (;;) {
-        const t = b[p++]!;
-        if (t === 0xff) break;
-        if (t === 0xfd) { neg = true; continue; }
-        if (t === 0xfc) { conds.push('OR'); continue; }
-        if (t === 14) {
-          const n = b[p++]!;
-          const ws: string[] = [];
-          for (let i = 0; i < n; i++) { const id = b.readUInt16LE(p); p += 2; ws.push(id === 9999 ? '*' : id === 1 ? 'any' : (words.get(id) ?? `#${id}`)); }
-          conds.push(`${neg ? '!' : ''}said(${ws.join(' ')})`);
-        } else {
-          const d = TESTS[t];
-          if (!d) return { lines: [...lines, `?? bad test ${t} at ${at}`], ok: false };
-          const a = Array.from(b.subarray(p, p + d[1]));
-          p += d[1];
-          conds.push(`${neg ? '!' : ''}${d[0]}(${a.join(',')})`);
-        }
-        neg = false;
-      }
+      const c = decodeConds(b, p, words);
+      if ('error' in c) return { lines: [...lines, c.error], ok: false };
+      p = c.next;
       const size = b.readUInt16LE(p);
       p += 2;
-      lines.push(`${ind()}if (${conds.join(' && ').replace(/ && OR && /g, ' || ')}) {`);
+      lines.push(`${ind()}if (${c.expr}) {`);
       closes.push(p + size);
     } else if (op === 0xfe) {
       const off = b.readInt16LE(p);
       p += 2;
       lines.push(`${ind()}goto ${p + off}`);
     } else {
-      const n = ARGS[op];
+      const n = ACTION_ARGC[op];
       if (n === undefined || op > 169) return { lines: [...lines, `?? bad op ${op} at ${at}`], ok: false };
       const a = Array.from(b.subarray(p, p + n));
       p += n;
@@ -99,7 +103,6 @@ export function disassemble(b: Buffer, words: Map<number, string>, msgs: Record<
   while (closes.length) { closes.pop(); lines.push(`${ind()}}`); }
   return { lines, ok: p === end };
 }
-
 
 /**
  * Condensed view for puzzle analysis: only the lines that move the player or change the inventory/score,
@@ -114,33 +117,16 @@ export function summarize(b: Buffer, words: Map<number, string>, interesting: (o
     while (stack.length && stack[stack.length - 1]!.close <= p) stack.pop();
     const op = b[p++]!;
     if (op === 0xff) {
-      const conds: string[] = [];
-      let neg = false;
-      for (;;) {
-        const t = b[p++]!;
-        if (t === 0xff) break;
-        if (t === 0xfd) { neg = true; continue; }
-        if (t === 0xfc) { conds.push('|'); continue; }
-        if (t === 14) {
-          const n = b[p++]!;
-          const ws: string[] = [];
-          for (let i = 0; i < n; i++) { const id = b.readUInt16LE(p); p += 2; ws.push(id === 9999 ? '*' : id === 1 ? 'any' : (words.get(id) ?? `#${id}`)); }
-          conds.push(`${neg ? '!' : ''}said(${ws.join(' ')})`);
-        } else {
-          const d = TESTS[t]!;
-          const a = Array.from(b.subarray(p, p + d[1]));
-          p += d[1];
-          conds.push(`${neg ? '!' : ''}${d[0]}(${a.join(',')})`);
-        }
-        neg = false;
-      }
+      const c = decodeConds(b, p, words);
+      if ('error' in c) break;
+      p = c.next;
       const size = b.readUInt16LE(p);
       p += 2;
-      stack.push({ cond: conds.join(' '), close: p + size });
+      stack.push({ cond: c.expr, close: p + size });
     } else if (op === 0xfe) {
       p += 2;
     } else if (op !== 0) {
-      const n = ARGS[op]!;
+      const n = ACTION_ARGC[op]!;
       const a = Array.from(b.subarray(p, p + n));
       p += n;
       const what = interesting(op, a);

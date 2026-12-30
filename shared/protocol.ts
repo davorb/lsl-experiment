@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { AgiAvatarSchema, AgiFrameSchema, AgiModalSchema } from './agi/protocol';
+import { AgiFrameSchema, AgiModalSchema } from './agi/protocol';
+import { priorityFromY, priorityStartY } from './agi/picture';
 
 export const CHAT_MAX = 200;
 export const NAME_MAX = 16;
@@ -57,15 +58,14 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('pose'), anim: AnimSchema }).strict(),
   z.object({ type: z.literal('choice'), hotspotId: z.string(), choice: z.string() }).strict(),
   // AGI mode
-  z.object({ type: z.literal('agi_cmd'), text: z.string() }).strict(),
+  z.object({ type: z.literal('agi_cmd'), text: z.string().max(160) }).strict(),
   z.object({ type: z.literal('agi_dir'), dir: z.number().int().min(0).max(8) }).strict(),
-  z.object({ type: z.literal('agi_goto'), x: z.number(), y: z.number() }).strict(),
-  z.object({ type: z.literal('agi_key'), ascii: z.number().int(), scan: z.number().int() }).strict(),
-  z.object({ type: z.literal('agi_ack'), mid: z.number().int(), value: z.union([z.string(), z.number()]).optional() }).strict(),
-  z.object({ type: z.literal('agi_menu'), controller: z.number().int() }).strict(),
+  z.object({ type: z.literal('agi_goto'), x: z.number().finite().min(0).max(160), y: z.number().finite().min(0).max(168) }).strict(),
+  z.object({ type: z.literal('agi_key'), ascii: z.number().int().min(0).max(255), scan: z.number().int().min(0).max(65535) }).strict(),
+  z.object({ type: z.literal('agi_ack'), mid: z.number().int().min(0), value: z.union([z.string().max(160), z.number().int().min(-1).max(255)]).optional() }).strict(),
+  z.object({ type: z.literal('agi_menu'), controller: z.number().int().min(0).max(255) }).strict(),
   z.object({ type: z.literal('agi_claim') }).strict(),
 ]);
-void AgiAvatarSchema;
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;
 
 // ---- server -> client ------------------------------------------------------
@@ -103,7 +103,7 @@ export const ServerMessageSchema = z.discriminatedUnion('type', [
   // AGI mode
   z.object({ type: z.literal('agi_welcome'), playerId: z.string(), chat: z.array(ChatEntrySchema) }).strict(),
   z.object({ type: z.literal('agi_frame'), frame: AgiFrameSchema }).strict(),
-  z.object({ type: z.literal('agi_pic'), version: z.number(), visual: z.string(), priority: z.string() }).strict(),
+  z.object({ type: z.literal('agi_pic'), version: z.number(), packed: z.string() }).strict(),
   z.object({ type: z.literal('agi_modal'), mid: z.number(), modal: AgiModalSchema, owner: z.string().nullable() }).strict(),
   z.object({ type: z.literal('agi_modal_close'), mid: z.number() }).strict(),
   z.object({ type: z.literal('agi_sound'), n: z.number().nullable() }).strict(),
@@ -218,11 +218,4 @@ export function scaleAt(room: Pick<Room, 'scale'>, y: number): number {
   return s.scaleMin + (s.scaleMax - s.scaleMin) * t;
 }
 
-/** AGI actor priority from foot Y: bands of 12px starting at y=48 (priority 5), capped at 14. */
-export function actorPriority(y: number): number {
-  return y < 48 ? 4 : Math.min(14, Math.floor((y - 48) / 12) + 5);
-}
-/** First foot Y at which an actor reaches priority `q`. */
-export function priorityStartY(q: number): number {
-  return q <= 4 ? 0 : 48 + (q - 5) * 12;
-}
+export { priorityFromY as actorPriority, priorityStartY };

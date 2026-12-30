@@ -1,4 +1,6 @@
 // AGI view resources: loops of cels (run-length encoded rows). Widths are in AGI pixels (160-wide space).
+import { EGA } from './picture';
+
 export interface ViewCel {
   w: number;
   h: number;
@@ -14,13 +16,14 @@ const u16 = (b: Uint8Array, o: number) => b[o]! | (b[o + 1]! << 8);
 export function parseView(b: Uint8Array): ParsedView | null {
   if (b.length < 5) return null;
   const nLoops = b[2]!;
-  if (nLoops === 0 || nLoops > 16 || 5 + nLoops * 2 > b.length) return null;
+  if (nLoops === 0 || nLoops > 32 || 5 + nLoops * 2 > b.length) return null;
   interface Raw { w: number; h: number; trans: number; mirror: boolean; mirrorOf: number; px: Uint8Array }
   const raw: Raw[][] = [];
   for (let l = 0; l < nLoops; l++) {
     const lo = u16(b, 5 + l * 2);
     if (lo >= b.length) return null;
     const nCels = b[lo]!;
+    if (lo + 1 + nCels * 2 > b.length) return null;
     const cels: Raw[] = [];
     for (let c = 0; c < nCels; c++) {
       const co = lo + u16(b, lo + 1 + c * 2);
@@ -61,4 +64,23 @@ export function parseView(b: Uint8Array): ParsedView | null {
     description = String.fromCharCode(...b.subarray(off, e));
   }
   return { loops, description };
+}
+
+/** Render a ViewCel to 2x-horizontally-doubled RGBA pixels (width = cel.w * 2, height = cel.h). */
+export function celToRGBA(cel: ViewCel): { width: number; height: number; data: Uint8ClampedArray<ArrayBuffer> } {
+  const width = cel.w * 2;
+  const height = cel.h;
+  const data = new Uint8ClampedArray(new ArrayBuffer(width * height * 4));
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < cel.w; x++) {
+      const idx = cel.data[y * cel.w + x]!;
+      if (idx === cel.trans) continue;
+      const col = EGA[idx]!;
+      for (let k = 0; k < 2; k++) {
+        const o = (y * width + x * 2 + k) * 4;
+        data[o] = col[0]; data[o + 1] = col[1]; data[o + 2] = col[2]; data[o + 3] = 255;
+      }
+    }
+  }
+  return { width, height, data };
 }

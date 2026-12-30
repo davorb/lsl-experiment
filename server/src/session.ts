@@ -12,6 +12,9 @@ import { itemLookText, loadIndex, loadRoom, makeText, runScript, type ScriptCont
 const WALK_SPEED = 70; // native px/s at scale 1.0
 const EXPIRY_MS = 10 * 60 * 1000;
 const MAX_SESSIONS = 200;
+const BACKPRESSURE_DROP_BYTES = 256 * 1024;
+const BACKPRESSURE_KILL_BYTES = 2 * 1024 * 1024;
+const RESERVED_NAMES = new Set(['game']);
 
 interface Exit { to: string; spawn: Pt }
 
@@ -51,12 +54,24 @@ export class Session {
     return this.conns.size;
   }
 
-  private send(c: Conn, msg: ServerMessage): void {
-    if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(msg));
+  private sendRaw(c: Conn, raw: string, opts?: { droppable?: boolean }): void {
+    if (c.ws.readyState !== c.ws.OPEN) return;
+    const buffered = c.ws.bufferedAmount ?? 0;
+    if (buffered > BACKPRESSURE_KILL_BYTES) {
+      if (typeof c.ws.terminate === 'function') c.ws.terminate();
+      return;
+    }
+    if (opts?.droppable && buffered > BACKPRESSURE_DROP_BYTES) return;
+    c.ws.send(raw);
   }
-  private broadcast(msg: ServerMessage, except?: string): void {
+  private send(c: Conn, msg: ServerMessage): void {
+    this.sendRaw(c, JSON.stringify(msg));
+  }
+  private broadcast(msg: ServerMessage, except?: string, droppable = false): void {
     const text = JSON.stringify(msg);
-    for (const c of this.conns.values()) if (c.id !== except && c.ws.readyState === c.ws.OPEN) c.ws.send(text);
+    for (const c of this.conns.values()) {
+      if (c.id !== except) this.sendRaw(c, text, { droppable });
+    }
   }
 
   private state(forRoom: string): SessionState {
@@ -66,10 +81,13 @@ export class Session {
   }
 
   private uniqueName(wanted: string | undefined): string {
-    const taken = new Set([...this.conns.values()].map((c) => c.p.name));
+    const taken = new Set([...this.conns.values()].map((c) => c.p.name.toLowerCase()));
     const clean = (wanted ?? '').replace(/[^\p{L}\p{N} _.-]/gu, '').trim().slice(0, NAME_MAX);
-    if (clean && !taken.has(clean)) return clean;
-    for (let n = 1; ; n++) if (!taken.has(`Guest${n}`)) return `Guest${n}`;
+    if (clean && !RESERVED_NAMES.has(clean.toLowerCase()) && !taken.has(clean.toLowerCase())) return clean;
+    for (let n = 1; ; n++) {
+      const guest = `Guest${n}`;
+      if (!taken.has(guest.toLowerCase())) return guest;
+    }
   }
 
   private spawnPoint(roomId: string): Pt {
@@ -193,7 +211,7 @@ export class Session {
         c.dirty = false;
       }
     }
-    if (Object.keys(moves).length) this.broadcast({ type: 'move', t: Date.now(), players: moves });
+    if (Object.keys(moves).length) this.broadcast({ type: 'move', t: Date.now(), players: moves }, undefined, true);
   }
 
   private changeRoom(c: Conn, to: Exit): void {
@@ -333,10 +351,25 @@ export class Registry {
     setInterval(() => this.checkReset(), Math.min(15_000, RESET_EVERY_MS / 4)).unref();
   }
 
+  active(): Session | AgiSession | null {
+    return this.game;
+  }
+
+  status(): { mode: 'agi' | 'legacy'; players: number } {
+    const isAgi = this.game
+      ? this.game instanceof AgiSession
+      : agiAvailable() && process.env.LSL_MODE !== 'legacy';
+    return { mode: isAgi ? 'agi' : 'legacy', players: this.game?.size ?? 0 };
+  }
+
   global(): Session | AgiSession | null {
     if (!this.game) {
       this.startedAt = Date.now();
-      const drop = () => { this.game = null; };
+      this.warned = false;
+      const drop = () => {
+        this.game = null;
+        this.warned = false;
+      };
       if (agiAvailable() && process.env.LSL_MODE !== 'legacy') {
         this.res ??= new AgiResources();
         this.game = new AgiSession(GLOBAL, this.res, drop);

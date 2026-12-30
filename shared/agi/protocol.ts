@@ -4,13 +4,6 @@ import { z } from 'zod';
 export const AgiObjSchema = z.object({ id: z.number(), view: z.number(), loop: z.number(), cel: z.number(), x: z.number(), y: z.number(), pri: z.number() }).strict();
 export type AgiObj = z.infer<typeof AgiObjSchema>;
 
-export const AgiPicOpSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('draw'), pic: z.number() }).strict(),
-  z.object({ kind: z.literal('overlay'), pic: z.number() }).strict(),
-  z.object({ kind: z.literal('add'), view: z.number(), loop: z.number(), cel: z.number(), x: z.number(), y: z.number(), pri: z.number() }).strict(),
-]);
-export type AgiPicOp = z.infer<typeof AgiPicOpSchema>;
-
 export const AgiModalSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('print'), text: z.string(), row: z.number().optional(), col: z.number().optional(), width: z.number().optional() }).strict(),
   z.object({ kind: z.literal('string'), prompt: z.string(), len: z.number() }).strict(),
@@ -45,7 +38,8 @@ export const AgiFrameSchema = z
     /** Player currently driving the ego (null when nobody has acted yet). */
     egoOwner: z.string().nullable(),
     avatars: z.array(AgiAvatarSchema),
-    menus: z.array(AgiMenuSchema),
+    /** Sent on welcome and whenever menu state changes (omitted on unchanged tick frames to save bandwidth). */
+    menus: z.array(AgiMenuSchema).optional(),
   })
   .strict();
 export type AgiFrame = z.infer<typeof AgiFrameSchema>;

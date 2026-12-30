@@ -9,14 +9,16 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); 
 #chatlog { position: absolute; left: 8px; top: 8px; max-width: 45%; line-height: 1.3; font-size: 12px; pointer-events: none; text-shadow: 0 1px 2px #000; }
 #chatlog div { background: #0008; padding: 1px 6px; margin-bottom: 2px; border-radius: 3px; width: fit-content; }
 #chatlog b { color: var(--accent); }
+#chatlog div.sys { background: #1c2238cc; color: #b7dcff; font-style: italic; border-left: 2px solid #55ffff; padding-left: 6px; }
+#chatlog div.sys .sys-tag { color: #55ffff; font-style: normal; }
 #hover { position: absolute; right: 8px; top: 8px; line-height: 1.3; font-size: 12px; background: #0008; padding: 2px 8px; border-radius: 3px; display: none; }
 #hud { display: flex; gap: 12px; align-items: stretch; width: min(100vw - 24px, 1100px); height: 118px; }
 #hud section { background: var(--panel); border: 1px solid var(--edge); border-radius: 6px; padding: 8px; min-width: 0; }
 #verbs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; width: 190px; }
 button, input { font: inherit; color: inherit; }
-#verbs button, #lobby button { background: #2a2333; border: 1px solid var(--edge); border-radius: 4px; padding: 6px 10px; cursor: pointer; }
+#verbs button, #lobby button, #fatal-error button { background: #2a2333; border: 1px solid var(--edge); border-radius: 4px; padding: 6px 10px; cursor: pointer; }
 #verbs button.on { background: var(--accent); color: #1a1208; border-color: var(--accent); }
-#verbs button:hover, #lobby button:hover { border-color: var(--accent); }
+#verbs button:hover, #lobby button:hover, #fatal-error button:hover { border-color: var(--accent); }
 #mid { flex: 1; display: flex; flex-direction: column; gap: 6px; }
 #inventory { display: flex; gap: 6px; flex-wrap: wrap; min-height: 28px; align-content: flex-start; }
 .item { background: #2a2333; border: 1px solid var(--edge); border-radius: 4px; padding: 3px 8px; font-size: 12px; }
@@ -31,8 +33,12 @@ button, input { font: inherit; color: inherit; }
 #lobby input[name=code] { text-transform: uppercase; letter-spacing: 0.3em; text-align: center; font-size: 18px; }
 #lobby .row { display: flex; gap: 8px; } #lobby .row button { flex: 1; }
 #lobby .err { color: #ff8f8f; min-height: 1.2em; font-size: 12px; }
+#fatal-error { background: var(--panel); border: 1px solid var(--edge); border-radius: 10px; padding: 24px; max-width: 420px; text-align: center; }
+#fatal-error h2 { margin: 0 0 8px; color: #ff8f8f; font-size: 18px; }
+#fatal-error p { margin: 0 0 14px; color: var(--dim); }
 .item.dim { opacity: .5; }
 #dialogue .text { white-space: pre-wrap; }
+#dialogue .text.showobj::after { content: ''; display: table; clear: both; }
 #dialogue .choices { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; line-height: 1.2; }
 #dialogue .choices button { text-align: left; background: #2a2333; border: 1px solid var(--edge); border-radius: 4px; padding: 5px 9px; cursor: pointer; font-size: 13px; }
 #dialogue .choices button:hover { border-color: var(--accent); background: #3a2f45; }
@@ -62,22 +68,25 @@ button, input { font: inherit; color: inherit; }
 #agi-inputs input { flex: 1; background: #120f17; border: 1px solid var(--edge); border-radius: 4px; padding: 8px 10px; }
 #agi-inputs input#agi-cmd { flex: 2; border-color: #5a4a70; }
 #agi-inputs input:disabled { opacity: .5; }
-#dialogue .hint { color: var(--dim); font-size: 12px; margin-top: 6px; }
-#dialogue img.obj { image-rendering: pixelated; height: 120px; float: left; margin-right: 14px; }
-#dialogue input.prompt { margin-top: 8px; width: 100%; background: #120f17; border: 1px solid var(--accent); border-radius: 4px; padding: 6px 8px; font-size: 15px; }
+#dialogue .hint { color: var(--dim); font-size: 12px; margin-top: 6px; clear: both; }
+#dialogue img.obj { image-rendering: pixelated; height: 120px; float: left; margin-right: 14px; margin-bottom: 4px; }
+#dialogue .prompt-row { display: flex; gap: 8px; margin-top: 8px; }
+#dialogue input.prompt { flex: 1; min-width: 0; background: #120f17; border: 1px solid var(--accent); border-radius: 4px; padding: 6px 8px; font-size: 15px; }
+#dialogue button.prompt-submit { background: var(--accent); color: #1a1208; border: 0; border-radius: 4px; padding: 6px 14px; font-weight: 700; cursor: pointer; }
 #agi-roster { font-size: 12px; color: var(--dim); }
 #lobby .note { color: var(--dim); font-size: 12px; text-align: center; }
 #agi-menubar .menu-items hr { border: 0; border-top: 1px solid var(--edge); margin: 3px 0; }
 #agi-menubar .menu-items .key { float: right; margin-left: 18px; color: var(--dim); font-size: 11px; }
 #agi-menubar { display: none !important; }
-#agi-banner { position: absolute; left: 0; right: 0; top: 0; padding: 10px; text-align: center; background: #5a1d1d; color: #fff; z-index: 8; font-size: 14px; }
+#agi-banner { position: absolute; left: 0; right: 0; top: 0; padding: 8px 12px; display: none; align-items: center; justify-content: center; gap: 10px; text-align: center; background: #5a1d1d; color: #fff; z-index: 8; font-size: 14px; line-height: 1.3; }
+#agi-banner button.retry { background: var(--accent); color: #1a1208; border: 0; border-radius: 4px; padding: 4px 10px; font-weight: 700; cursor: pointer; }
 
 /* ---- responsive / touch ---- */
 html, body { min-height: 100%; }
 @supports (height: 100dvh) { #app { min-height: 100dvh; } }
 #stage canvas, #stage { touch-action: manipulation; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
 #agi-keys { display: none; gap: 6px; flex-wrap: wrap; justify-content: center; }
-#agi-keys button { background: var(--accent); color: #1a1208; border: 0; border-radius: 6px; padding: 10px 18px; font-weight: 700; min-width: 48px; }
+#agi-keys button { background: var(--accent); color: #1a1208; border: 0; border-radius: 6px; padding: 10px 14px; font-weight: 700; min-width: 44px; cursor: pointer; }
 #dialogue { max-height: 78%; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 @media (max-width: 700px) {
   html, body { overflow-y: auto; overflow-x: hidden; }
@@ -93,10 +102,11 @@ html, body { min-height: 100%; }
   #dialogue { left: 6px; right: 6px; bottom: 6px; padding: 8px 10px; font-size: 13px; }
   #dialogue .choices button { padding: 10px 10px; font-size: 13px; }
   #dialogue img.obj { height: 80px; }
+  #dialogue input.prompt { font-size: 16px; }
   #chatlog { font-size: 10px; max-width: 70%; }
   #lobby form { width: min(340px, 92vw); padding: 18px; }
   #lobby input { font-size: 16px; }
-  #agi-banner { font-size: 12px; padding: 6px; }
+  #agi-banner { font-size: 12px; padding: 6px 10px; }
 }
 @media (max-height: 480px) and (orientation: landscape) {
   #agi-roster { display: none; }

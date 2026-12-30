@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { PNG } from 'pngjs';
-import { decodeMessages, decodeObjects, decodePicture, decodeView, isAgiDir, listResources, pictureToRGBA, viewDescription, PIC_H } from './agi';
+import { decodeMessages, decodeObjects, decodePicture, decodeView, findGameFile, isAgiDir, listResources, pictureToRGBA, viewDescription, PIC_H } from './agi';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const args = process.argv.slice(2);
@@ -15,6 +15,7 @@ const opt = (name: string): string | undefined => {
 };
 const GAME = path.resolve(opt('game-data') ?? path.join(ROOT, 'game-data'));
 const CONTENT = path.join(ROOT, 'content');
+const fastRawOnly = args.includes('--raw-only');
 
 function fail(msg: string): never {
   console.error(`extract: ${msg}`);
@@ -81,6 +82,10 @@ function updateIndex(rooms: string[], player: IndexFile['player'] | undefined): 
 // ---- AGI (LSL1) ---------------------------------------------------------------
 
 function extractAgi(): void {
+  if (fastRawOnly) {
+    extractRawResources();
+    return;
+  }
   const pics = listResources(GAME, 'PICDIR');
   const views = listResources(GAME, 'VIEWDIR');
   const rooms: string[] = [];
@@ -171,8 +176,8 @@ function extractRawResources(): void {
     counts.push(`${res.size} ${dirName}`);
   }
   for (const [src, dest] of [['WORDS.TOK', 'words.bin'], ['OBJECT', 'object.bin']] as const) {
-    const f = path.join(GAME, src);
-    if (fs.existsSync(f)) fs.copyFileSync(f, path.join(out, dest));
+    const f = findGameFile(GAME, src);
+    if (f) fs.copyFileSync(f, path.join(out, dest));
   }
   console.log(`agi resources: ${counts.join(', ')}, words, objects`);
 }

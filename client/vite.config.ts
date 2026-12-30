@@ -12,5 +12,14 @@ export default defineConfig({
       '/content': `http://localhost:${SERVER}`,
     },
   },
-  build: { target: 'es2022' },
+  build: {
+    target: 'es2022',
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/pixi.js') || id.includes('node_modules/@pixi/')) return 'pixi';
+        },
+      },
+    },
+  },
 });

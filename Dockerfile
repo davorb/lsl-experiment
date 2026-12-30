@@ -28,6 +28,6 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh && chown -R node:node /app
 USER node
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s \
-  CMD wget -qO- http://127.0.0.1:${PORT}/ >/dev/null || exit 1
+  CMD wget -qO- http://127.0.0.1:${PORT}/healthz >/dev/null || exit 1
 ENTRYPOINT ["docker-entrypoint.sh"]
-CMD ["npm", "run", "start", "-w", "server"]
+CMD ["node", "--import", "tsx", "server/src/index.ts"]

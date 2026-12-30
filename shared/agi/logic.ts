@@ -1,6 +1,17 @@
-// AGI logic resources (bytecode + message table) and the WORDS.TOK vocabulary.
+// AGI logic resources (bytecode + message table), opcode arg counts, WORDS.TOK vocabulary, and OBJECT file.
 const KEY = 'Avis Durgan';
 const u16 = (b: Uint8Array, o: number) => b[o]! | (b[o + 1]! << 8);
+
+/** Argument counts for AGI v2 action opcodes (0..169). */
+export const ACTION_ARGC: readonly number[] = [
+  0,1,1,2,2,2,2,2,2,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,1,1,0,1,1,1,1,0,1,1,3,3,3,3,2,2,2,2,1,1,2,2,2,
+  2,2,2,2,2,2,1,2,1,1,1,1,1,1,1,1,1,1,1,3,1,1,1,2,1,2,2,1,1,2,2,5,5,3,1,1,2,2,1,1,4,0,1,1,1,2,2,2,1,2,
+  0,1,1,3,3,3,0,0,1,2,1,3,0,0,2,5,2,1,2,0,0,3,7,7,0,0,0,0,0,1,3,0,0,1,1,0,0,0,0,0,0,0,1,1,1,0,0,3,3,0,
+  3,4,4,1,5,2,1,2,0,1,1,0,1,0,0,2,2,2,2,0,
+];
+
+/** Argument counts for AGI v2 test opcodes (index 14 = said, variable length). */
+export const TEST_ARGC: readonly number[] = [0,2,2,2,2,2,2,1,1,1,2,5,1,0,0,2,5,5,5];
 
 export interface ParsedLogic {
   /** Bytecode, starting at offset 0 = first instruction. */
@@ -10,7 +21,8 @@ export interface ParsedLogic {
 }
 
 export function parseLogic(b: Uint8Array): ParsedLogic {
-  const codeEnd = 2 + u16(b, 0);
+  if (b.length < 2) return { code: new Uint8Array(0), messages: {} };
+  const codeEnd = Math.min(b.length, 2 + u16(b, 0));
   const code = b.slice(2, codeEnd);
   const messages: Record<number, string> = {};
   const msgStart = codeEnd;
@@ -67,6 +79,7 @@ export interface GameObjectDef { id: number; name: string; room: number }
 
 /** OBJECT file: item names and starting rooms (XOR-encrypted in most releases). */
 export function parseObjects(raw: Uint8Array): GameObjectDef[] {
+  if (raw.length <= 6) return [];
   const dec = raw.map((c, i) => c ^ KEY.charCodeAt(i % KEY.length));
   const ok = (b: Uint8Array) => b.length > 6 && u16(b, 0) > 0 && u16(b, 0) < b.length && u16(b, 0) % 3 === 0;
   const b = !ok(raw) && ok(dec) ? dec : raw;

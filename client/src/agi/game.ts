@@ -1,12 +1,13 @@
-// Client for the AGI-interpreter mode: DOM chrome (menus, status, command line, dialogs) around the Pixi scene.
+// Client for the AGI-interpreter mode: DOM chrome (status, command line, dialogs) around the Pixi scene.
 import { Application } from 'pixi.js';
-import { EGA } from '../../../shared/agi/picture';
+import { decodePicBuffers, EGA } from '../../../shared/agi/picture';
 import type { AgiFrame, AgiModal } from '../../../shared/agi/protocol';
-import type { ChatEntry, ServerMessage } from '../../../shared/protocol';
-import type { Net } from '../net';
-import { AgiScene } from './scene';
-import { Synth, scheduleSound } from './sound';
 import { parseSound } from '../../../shared/agi/sound';
+import type { ChatEntry, ServerMessage } from '../../../shared/protocol';
+import { viewCelDataUrl } from '../content';
+import type { Net } from '../net';
+import { AgiScene, DISP_H, DISP_W } from './scene';
+import { Synth, scheduleSound } from './sound';
 
 const b64 = (s: string): Uint8Array => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const rgb = (c: number): string => `rgb(${EGA[c & 15]!.join(',')})`;
@@ -31,6 +32,8 @@ const LOAD_QUIPS = [
 const ARROW_DIR: Record<string, [number, number]> = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
 const DIR_OF = (dx: number, dy: number): number => [[8, 1, 2], [7, 0, 3], [6, 5, 4]][dy + 1]![dx + 1]!;
 const FKEY_SCAN: Record<string, number> = { F1: 59, F2: 60, F3: 61, F4: 62, F5: 63, F6: 64, F7: 65, F8: 66, F9: 67, F10: 68, F11: 87, F12: 88 };
+const MODAL_DEBOUNCE_MS = 250;
+const MAX_HISTORY = 30;
 
 export class AgiGame {
   private scene!: AgiScene;
@@ -38,9 +41,22 @@ export class AgiGame {
   private names: Record<string, string> = {};
   private modalId: number | null = null;
   private modalKind: AgiModal['kind'] | null = null;
+  private modalOpenedAt = 0;
   private zoom = 2;
+  private appliedZoom = -1;
+  private layoutRaf = 0;
   private ready = false;
   private queue: ServerMessage[] = [];
+
+  // DOM diff signatures to prevent 20-40 Hz DOM thrashing.
+  private statusSig = '';
+  private rosterSig = '';
+  private textsSig = '';
+
+  // Classic Sierra command history (ArrowUp/ArrowDown + F3 repeat).
+  private history: string[] = [];
+  private historyIdx = -1;
+  private historyDraft = '';
 
   private root = el<HTMLDivElement>('div', { id: 'agi' });
   private menubar = el<HTMLDivElement>('div', { id: 'agi-menubar' });
@@ -74,14 +90,14 @@ export class AgiGame {
   async start(): Promise<void> {
     const app = new Application();
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
-    await app.init({ width: 320, height: 168, background: 0x000000, antialias: false, resolution: dpr, autoDensity: true, preference: 'webgl' });
+    await app.init({ width: DISP_W, height: DISP_H, background: 0x000000, antialias: false, resolution: dpr, autoDensity: true, preference: 'webgl' });
     this.scene = new AgiScene(app);
     this.scene.names = this.names;
     this.buildDom(app.canvas);
     this.layout();
-    window.addEventListener('resize', () => this.layout());
-    window.addEventListener('orientationchange', () => setTimeout(() => this.layout(), 150));
-    window.visualViewport?.addEventListener('resize', () => this.layout());
+    window.addEventListener('resize', () => this.scheduleLayout());
+    window.addEventListener('orientationchange', () => setTimeout(() => this.scheduleLayout(), 150));
+    window.visualViewport?.addEventListener('resize', () => this.scheduleLayout());
     window.addEventListener('keydown', (e) => this.keydown(e));
     window.addEventListener('keyup', (e) => this.keyup(e));
     window.addEventListener('blur', () => { if (this.pressed.size) { this.pressed.clear(); this.sendDir(); } });
@@ -100,6 +116,7 @@ export class AgiGame {
     const verb = (label: string, text: string, send: boolean) => {
       const b = el<HTMLButtonElement>('button', { type: 'button', textContent: label });
       b.onclick = () => {
+        this.synth.resume();
         if (send) this.sendCommand(text);
         else { this.cmdInput.value = text; this.cmdInput.focus(); }
       };
@@ -115,31 +132,95 @@ export class AgiGame {
     // Function keys (the casino uses F4/F6/F8): on-screen buttons for phones, which have none.
     for (const f of ['F4', 'F6', 'F8']) {
       const b = el<HTMLButtonElement>('button', { type: 'button', textContent: f, title: `Press ${f}` });
-      b.onclick = () => { if (this.modalId === null) this.net.send({ type: 'agi_key', ascii: 0, scan: FKEY_SCAN[f]! }); };
+      b.onclick = () => { this.synth.resume(); if (this.modalId === null) this.net.send({ type: 'agi_key', ascii: 0, scan: FKEY_SCAN[f]! }); };
       verbs.append(b);
     }
     const mute = el<HTMLButtonElement>('button', { type: 'button', textContent: '♪ on', title: 'Toggle music' });
     mute.onclick = () => { this.synth.setMuted(!this.synth.muted); mute.textContent = this.synth.muted ? '♪ off' : '♪ on'; };
     mute.className = 'mute';
-    this.claimBtn.onclick = () => { if (this.modalId === null) this.net.send({ type: 'agi_claim' }); };
+    this.claimBtn.onclick = () => { this.synth.resume(); if (this.modalId === null) this.net.send({ type: 'agi_claim' }); };
     this.claimBtn.style.display = 'none';
     verbs.append(this.claimBtn, mute);
+
     this.cmdInput.addEventListener('keydown', (e) => {
       e.stopPropagation();
-      if (e.key === 'Enter') { this.sendCommand(this.cmdInput.value); this.cmdInput.value = ''; }
-      else if (FKEY_SCAN[e.key] !== undefined) this.keydown(e);
-      else if (ARROW_DIR[e.key]) { e.preventDefault(); this.keydown(e); }
+      this.synth.resume();
+      if (e.key === 'Enter') {
+        this.sendCommand(this.cmdInput.value);
+        this.cmdInput.value = '';
+        this.historyIdx = -1;
+        this.historyDraft = '';
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (this.cmdInput.value) {
+          this.cmdInput.value = '';
+          this.historyIdx = -1;
+        } else {
+          this.cmdInput.blur();
+        }
+        return;
+      }
+      if (e.key === 'F3') {
+        e.preventDefault();
+        this.recallLastCommand();
+        return;
+      }
+      if (FKEY_SCAN[e.key] !== undefined) {
+        this.keydown(e);
+        return;
+      }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        if (this.history.length > 0) {
+          e.preventDefault();
+          this.browseHistory(e.key === 'ArrowUp' ? -1 : 1);
+          return;
+        }
+        if (this.cmdInput.value === '') {
+          e.preventDefault();
+          this.keydown(e);
+        }
+        return;
+      }
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        // Only hijack horizontal arrows for walking when cmdInput is empty; otherwise let user edit text normally!
+        if (this.cmdInput.value === '') {
+          e.preventDefault();
+          this.keydown(e);
+        }
+        return;
+      }
     });
     this.cmdInput.addEventListener('keyup', (e) => { if (ARROW_DIR[e.key]) this.keyup(e); });
+
     this.chatInput.addEventListener('keydown', (e) => {
       e.stopPropagation();
-      if (e.key === 'Enter' && this.chatInput.value.trim()) { this.net.send({ type: 'chat', text: this.chatInput.value }); this.chatInput.value = ''; }
-      else if (FKEY_SCAN[e.key] !== undefined) this.keydown(e);
+      this.synth.resume();
+      if (e.key === 'Enter' && this.chatInput.value.trim()) {
+        this.net.send({ type: 'chat', text: this.chatInput.value });
+        this.chatInput.value = '';
+      } else if (e.key === 'Escape') {
+        this.chatInput.blur();
+      } else if (FKEY_SCAN[e.key] !== undefined) {
+        this.keydown(e);
+      }
     });
-    // Keys for screens that wait for a keypress (the age quiz, "press any key"): phones have no keyboard to hand.
-    for (const [label, ascii] of [['A', 97], ['B', 98], ['C', 99], ['D', 100], ['Enter ⏎', 13]] as const) {
+
+    // Keys for screens that wait for a keypress (the age quiz, "press any key", Y/N prompts): phones have no keyboard.
+    const quickKeys: readonly [string, number, number][] = [
+      ['A', 97, 0],
+      ['B', 98, 0],
+      ['C', 99, 0],
+      ['D', 100, 0],
+      ['Y', 121, 0],
+      ['N', 110, 0],
+      ['Enter ⏎', 13, 28],
+      ['Esc', 27, 1],
+    ];
+    for (const [label, ascii, scan] of quickKeys) {
       const b = el<HTMLButtonElement>('button', { type: 'button', textContent: label });
-      b.onclick = () => this.net.send({ type: 'agi_key', ascii, scan: ascii === 13 ? 28 : 0 });
+      b.onclick = () => { this.synth.resume(); this.net.send({ type: 'agi_key', ascii, scan }); };
       this.keys.append(b);
     }
     this.keys.style.display = 'none';
@@ -162,25 +243,67 @@ export class AgiGame {
     this.modalBox.style.display = 'none';
   }
 
-  /** Fit the picture to the screen: integer zoom when there is room (crisp pixels), a fractional fit on phones. */
+  private recallLastCommand(): void {
+    if (!this.history.length || this.cmdInput.disabled) return;
+    const last = this.history[this.history.length - 1]!;
+    this.historyIdx = this.history.length - 1;
+    this.cmdInput.value = last;
+    this.cmdInput.focus();
+    this.cmdInput.setSelectionRange(last.length, last.length);
+  }
+
+  private browseHistory(delta: -1 | 1): void {
+    if (!this.history.length) return;
+    if (this.historyIdx === -1) {
+      if (delta === 1) return;
+      this.historyDraft = this.cmdInput.value;
+      this.historyIdx = this.history.length - 1;
+    } else {
+      const next = this.historyIdx + delta;
+      if (next < 0) {
+        this.historyIdx = 0;
+      } else if (next >= this.history.length) {
+        this.historyIdx = -1;
+        this.cmdInput.value = this.historyDraft;
+        this.cmdInput.setSelectionRange(this.historyDraft.length, this.historyDraft.length);
+        return;
+      } else {
+        this.historyIdx = next;
+      }
+    }
+    const val = this.history[this.historyIdx] ?? '';
+    this.cmdInput.value = val;
+    this.cmdInput.setSelectionRange(val.length, val.length);
+  }
+
+  private scheduleLayout(): void {
+    if (this.layoutRaf) return;
+    this.layoutRaf = requestAnimationFrame(() => {
+      this.layoutRaf = 0;
+      this.layout();
+    });
+  }
+
+  /** Fit the 4:3 CRT picture to the screen: integer zoom when there is room (crisp pixels), fractional on phones. */
   private layout(): void {
     const vw = window.innerWidth;
     const vh = window.visualViewport?.height ?? window.innerHeight;
     const pad = vw < 700 ? 8 : 24;
-    // Short landscape screens (phones on their side): picture on the left, controls in a column on the right.
-    const side = vh < 480 && vw > vh;
+    // Base landscape side-by-side detection on window.innerHeight (NOT keyboard-shrunk visualViewport.height!).
+    const side = window.innerHeight < 500 && vw > window.innerHeight;
     const compact = vw < 700 && !side;
     const fit = (uiHeight: number): number => {
-      let z = side ? Math.min((vw * 0.6) / 320, (vh - 44) / 168) : Math.min((vw - 2 * pad) / 320, (vh - uiHeight) / 168);
+      let z = side
+        ? Math.min((vw * 0.6) / DISP_W, (vh - 44) / DISP_H)
+        : Math.min((vw - 2 * pad) / DISP_W, (vh - uiHeight) / DISP_H);
       z = z >= 2 ? Math.floor(z) : Math.max(0.75, z);
-      return Math.floor(320 * z) / 320; // whole-pixel width
+      return Math.floor(DISP_W * z) / DISP_W; // whole-pixel width
     };
-    const apply = (z: number) => {
+    const sizeDom = (z: number) => {
       this.zoom = z;
-      this.stage.style.width = `${Math.round(320 * z)}px`;
-      this.stage.style.height = `${Math.round(168 * z)}px`;
-      this.root.style.width = side ? '100%' : `${Math.round(320 * z)}px`;
-      this.scene.setZoom(z);
+      this.stage.style.width = `${Math.round(DISP_W * z)}px`;
+      this.stage.style.height = `${Math.round(DISP_H * z)}px`;
+      this.root.style.width = side ? '100%' : `${Math.round(DISP_W * z)}px`;
     };
     this.root.classList.toggle('side', side);
     this.root.classList.toggle('compact', compact || side);
@@ -188,21 +311,38 @@ export class AgiGame {
     const inline = compact || side;
     if (inline && this.modalBox.parentElement !== this.root) this.root.insertBefore(this.modalBox, this.stage.nextSibling);
     if (!inline && this.modalBox.parentElement !== this.stage) this.stage.append(this.modalBox);
-    // First guess with a typical chrome height, then correct once using the real measured height.
-    apply(fit(this.zoom ? Math.max(120, this.root.offsetHeight - this.stage.offsetHeight) : 190));
+
+    // Measure chrome height using DOM sizing first, then call scene.setZoom at most ONCE when zoom actually changed.
+    let z = fit(this.zoom ? Math.max(120, this.root.offsetHeight - this.stage.offsetHeight) : 190);
+    sizeDom(z);
     if (!side) {
       const ui = this.root.offsetHeight - this.stage.offsetHeight;
-      if (ui > 0) apply(fit(ui + 8));
+      if (ui > 0) {
+        const z2 = fit(ui + 8);
+        if (z2 !== z) {
+          z = z2;
+          sizeDom(z);
+        }
+      }
+    }
+    if (z !== this.appliedZoom) {
+      this.appliedZoom = z;
+      this.scene.setZoom(z);
     }
     this.renderTexts();
   }
 
   private sendCommand(text: string): void {
-    if (!text.trim()) return;
-    this.net.send({ type: 'agi_cmd', text });
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (this.history[this.history.length - 1] !== trimmed) {
+      this.history.push(trimmed);
+      if (this.history.length > MAX_HISTORY) this.history.shift();
+    }
+    this.historyIdx = -1;
+    this.net.send({ type: 'agi_cmd', text: trimmed });
   }
 
-  /** The server went away (a restart, a network drop): retry until it is back, then rejoin the shared game. */
   /** Verification aid: render a sound with the real synth code into an offline buffer and return its samples. */
   async renderSoundOffline(n: number, seconds: number): Promise<{ sampleRate: number; samples: Float32Array }> {
     const r = await fetch(`/content/agi/snd/${n}.bin`);
@@ -218,12 +358,32 @@ export class AgiGame {
     return { sampleRate, samples: buf.getChannelData(0) };
   }
 
+  private showBanner(message: string, retry = false): void {
+    this.banner.replaceChildren(el('span', { textContent: message }));
+    if (retry) {
+      const btn = el<HTMLButtonElement>('button', { type: 'button', textContent: 'Retry', className: 'retry' });
+      btn.onclick = () => {
+        this.reconnecting = false;
+        void this.reconnect();
+      };
+      this.banner.append(' ', btn);
+    }
+    this.banner.style.display = 'flex';
+  }
+
+  private hideBanner(): void {
+    this.banner.style.display = 'none';
+    this.banner.replaceChildren();
+  }
+
   private reconnecting = false;
   private async reconnect(): Promise<void> {
     if (this.reconnecting) return;
     this.reconnecting = true;
-    this.banner.textContent = 'Connection lost. Reconnecting…';
-    this.banner.style.display = 'block';
+    this.synth.stop();
+    this.pressed.clear();
+    this.lastDir = 0;
+    this.showBanner('Connection lost. Reconnecting…');
     this.closeModal();
     for (let attempt = 0; ; attempt++) {
       await new Promise((r) => setTimeout(r, Math.min(5000, 1000 + attempt * 500)));
@@ -246,22 +406,35 @@ export class AgiGame {
     switch (m.type) {
       case 'agi_welcome':
         this.me = m.playerId;
+        this.pressed.clear();
+        this.lastDir = 0;
         for (const k of Object.keys(this.names)) delete this.names[k];
-        this.banner.style.display = 'none';
+        this.hideBanner();
         break;
-      case 'agi_pic': this.scene.setPicture(b64(m.visual), b64(m.priority)); break;
+      case 'agi_pic': {
+        const { visual, priority } = decodePicBuffers(b64(m.packed));
+        this.scene.setPicture(visual, priority, m.version);
+        break;
+      }
       case 'agi_frame': this.onFrame(m.frame); break;
       case 'agi_modal': this.openModal(m.mid, m.modal, m.owner); break;
       case 'agi_modal_close': if (this.modalId === m.mid) this.closeModal(); break;
       case 'agi_sound': void this.synth.play(m.n); break;
       case 'agi_shake': this.shake(m.n); break;
-      case 'agi_players': Object.assign(this.names, m.players); for (const k of Object.keys(this.names)) if (!(k in m.players)) delete this.names[k]; this.renderRoster(); break;
+      case 'agi_players':
+        Object.assign(this.names, m.players);
+        for (const k of Object.keys(this.names)) if (!(k in m.players)) delete this.names[k];
+        this.renderRoster();
+        break;
       case 'chat': {
         this.addChat(m.entry);
-        this.scene.showBubble(m.entry.id, m.entry.text);
+        if (m.entry.id !== 'sys') this.scene.showBubble(m.entry.id, m.entry.text);
         break;
       }
-      case 'error': console.warn(m.message); break;
+      case 'error':
+        this.reconnecting = false;
+        this.showBanner(m.message || 'Server error.', true);
+        break;
       default: break;
     }
   }
@@ -269,24 +442,36 @@ export class AgiGame {
   private onFrame(f: AgiFrame): void {
     this.frame = f;
     if (f.room !== this.loadRoom) this.beginLoading(f.room);
-    this.scene.setRoom(f.room);
-    this.scene.update(f.objs, f.avatars, f.egoOwner);
-    this.statusBar.style.visibility = f.statusLine ? 'visible' : 'hidden';
+    this.synth.setGameSoundOn(f.soundOn);
+    this.scene.setRoom(f.room, f.picVersion);
+    this.scene.update(f);
+
     const isLarry = f.egoOwner === this.me;
     const owner = f.egoOwner ? this.names[f.egoOwner] ?? '' : '';
-    this.statusBar.replaceChildren(
-      el('span', { textContent: `Score: ${f.score} of ${f.maxScore}` }),
-      el('span', {
-        className: isLarry ? 'who driving' : 'who',
-        textContent: isLarry ? '★ You are Larry' : owner ? `Larry: ${owner} (you are a ghost)` : '',
-      }),
-    );
-    this.claimBtn.style.display = !isLarry && f.egoOwner !== null ? '' : 'none';
-    this.claimBtn.disabled = this.modalId !== null;
-    this.cmdInput.disabled = !f.accept || this.modalId !== null;
-    this.keys.style.display = !f.accept && this.modalId === null ? 'flex' : 'none';
+    const statusSig = `${f.statusLine ? 1 : 0}|${f.score}|${f.maxScore}|${isLarry ? 1 : 0}|${owner}`;
+    if (statusSig !== this.statusSig) {
+      this.statusSig = statusSig;
+      this.statusBar.style.visibility = f.statusLine ? 'visible' : 'hidden';
+      this.statusBar.replaceChildren(
+        el('span', { textContent: `Score: ${f.score} of ${f.maxScore}` }),
+        el('span', {
+          className: isLarry ? 'who driving' : 'who',
+          textContent: isLarry ? '★ You are Larry' : owner ? `Larry: ${owner} (you are a ghost)` : '',
+        }),
+      );
+    }
+
+    const claimDisplay = !isLarry && f.egoOwner !== null ? '' : 'none';
+    if (this.claimBtn.style.display !== claimDisplay) this.claimBtn.style.display = claimDisplay;
+    const modalOpen = this.modalId !== null;
+    if (this.claimBtn.disabled !== modalOpen) this.claimBtn.disabled = modalOpen;
+    const cmdDisabled = !f.accept || modalOpen;
+    if (this.cmdInput.disabled !== cmdDisabled) this.cmdInput.disabled = cmdDisabled;
+    const keysDisplay = !f.accept && !modalOpen ? 'flex' : 'none';
+    if (this.keys.style.display !== keysDisplay) this.keys.style.display = keysDisplay;
+
     this.renderRoster();
-    this.renderMenus(f);
+    if (f.menus !== undefined) this.renderMenus(f.menus);
     this.renderTexts();
   }
 
@@ -342,16 +527,23 @@ export class AgiGame {
     const owner = this.frame?.egoOwner ?? null;
     const entries = Object.entries(this.names);
     const parts = entries.map(([id, name]) => `${name}${id === this.me ? ' (you)' : ''}${id === owner ? ' ★ Larry' : ''}`);
-    const hint = owner && owner !== this.me ? 'Only ★ Larry can walk through doors — click "★ Drive Larry" or type a command to take over.' : 'Type a command to act, or walk around with arrow keys / click.';
-    this.roster.textContent = `In this game (${entries.length}): ${parts.join(' · ') || '—'}. ${hint}`;
+    const hint = owner && owner !== this.me
+      ? 'Only ★ Larry can walk through doors — click "★ Drive Larry" or type a command to take over.'
+      : 'Type a command to act, or walk around with arrow keys / click.';
+    const text = `In this game (${entries.length}): ${parts.join(' · ') || '—'}. ${hint}`;
+    if (text === this.rosterSig) return;
+    this.rosterSig = text;
+    this.roster.textContent = text;
   }
 
-  private renderMenus(f: AgiFrame): void {
-    const sig = JSON.stringify(f.menus);
+  private renderMenus(menus: NonNullable<AgiFrame['menus']>): void {
+    const sig = JSON.stringify(menus);
     if (this.menubar.dataset['sig'] === sig) return;
     this.menubar.dataset['sig'] = sig;
+    // Menubar is intentionally hidden via CSS (#agi-menubar { display: none !important; }); skip DOM churn while hidden.
+    if (getComputedStyle(this.menubar).display === 'none') return;
     this.menubar.replaceChildren(
-      ...f.menus.map((menu) => {
+      ...menus.map((menu) => {
         const items = el<HTMLDivElement>('div', { className: 'menu-items' });
         for (const it of menu.items) {
           if (/^-+$/.test(it.text.trim())) { items.append(el('hr')); continue; }
@@ -369,26 +561,39 @@ export class AgiGame {
     const f = this.frame;
     if (!f) return;
     const z = this.zoom;
+    const visible = f.texts.filter((t) => (f.textMode ? true : t.row >= 1 && t.row <= 21));
+    const sig = `${z}|${f.textMode ? 1 : 0}|${visible.map((t) => `${t.row},${t.col},${t.fg},${t.bg},${t.text}`).join('\u0001')}`;
+    if (sig === this.textsSig) return;
+    this.textsSig = sig;
+
+    const stageW = Math.round(DISP_W * z);
+    const stageH = Math.round(DISP_H * z);
+    const colW = stageW / 40;
+    const rowH = f.textMode ? stageH / 25 : stageH / 21;
+    const fontSize = Math.max(8, Math.floor(Math.min(rowH * 0.88, colW / 0.62)));
+    const letterSpacing = Math.max(0, colW - fontSize * 0.65);
+
     this.texts.style.background = f.textMode ? '#000' : 'transparent';
-    this.texts.style.fontSize = `${8 * z}px`;
-    this.texts.style.lineHeight = `${8 * z}px`;
-    this.texts.style.letterSpacing = `${3.2 * z}px`;
+    this.texts.style.fontSize = `${fontSize}px`;
+    this.texts.style.lineHeight = `${rowH}px`;
+    this.texts.style.letterSpacing = `${letterSpacing.toFixed(2)}px`;
     this.texts.replaceChildren(
-      ...f.texts
-        .filter((t) => (f.textMode ? true : t.row >= 1 && t.row <= 21))
-        .map((t) => {
-          const span = el<HTMLSpanElement>('span', { textContent: t.text });
-          span.style.left = `${t.col * 8 * z}px`;
-          span.style.top = `${(f.textMode ? t.row * 7 : t.row - 1 === 0 ? 0 : (t.row - 1) * 8) * z}px`;
-          span.style.color = rgb(t.fg);
-          span.style.background = t.bg === 0 ? 'transparent' : rgb(t.bg);
-          return span;
-        }),
+      ...visible.map((t) => {
+        const span = el<HTMLSpanElement>('span', { textContent: t.text });
+        span.style.left = `${(t.col * colW).toFixed(1)}px`;
+        span.style.top = `${((f.textMode ? t.row : t.row - 1) * rowH).toFixed(1)}px`;
+        span.style.color = rgb(t.fg);
+        span.style.background = t.bg === 0 ? 'transparent' : rgb(t.bg);
+        return span;
+      }),
     );
   }
 
   private addChat(e: ChatEntry): void {
-    const row = el<HTMLDivElement>('div', {}, el('b', { textContent: `${e.name}: ` }), e.text);
+    const isSys = e.id === 'sys';
+    const row = isSys
+      ? el<HTMLDivElement>('div', { className: 'sys' }, el('span', { className: 'sys-tag', textContent: '★ ' }), e.text)
+      : el<HTMLDivElement>('div', {}, el('b', { textContent: `${e.name}: ` }), e.text);
     this.chatlog.append(row);
     while (this.chatlog.children.length > 6) this.chatlog.firstElementChild?.remove();
     setTimeout(() => row.remove(), 20000);
@@ -399,10 +604,14 @@ export class AgiGame {
   private openModal(mid: number, modal: AgiModal, owner: string | null): void {
     this.modalId = mid;
     this.modalKind = modal.kind;
+    this.modalOpenedAt = performance.now();
+    this.pressed.clear();
+    this.lastDir = 0;
     this.cmdInput.disabled = true;
     this.claimBtn.disabled = true;
     const box = this.modalBox;
     const ack = (value?: string | number) => this.net.send({ type: 'agi_ack', mid, value });
+    const canDismiss = () => performance.now() - this.modalOpenedAt >= MODAL_DEBOUNCE_MS;
     box.replaceChildren();
     const body = el<HTMLDivElement>('div', { className: 'text' });
     box.append(body);
@@ -411,14 +620,16 @@ export class AgiGame {
       case 'print':
       case 'message':
         body.textContent = modal.text;
-        hint('Press Enter or click to continue');
-        box.onclick = () => ack();
+        hint('Press Enter, Esc, or click to continue');
+        box.onclick = () => { if (canDismiss()) ack(); };
         break;
       case 'showobj': {
-        const img = el<HTMLImageElement>('img', { src: `/content/sprites/${modal.view}/0_0.png`, className: 'obj' });
+        body.classList.add('showobj');
+        const img = el<HTMLImageElement>('img', { className: 'obj', alt: modal.name });
+        void viewCelDataUrl(modal.view, 0, 0).then((url) => { img.src = url; });
         body.append(img, el('div', { textContent: `${modal.name}\n${modal.desc}` }));
-        hint('Press Enter or click to continue');
-        box.onclick = () => ack();
+        hint('Press Enter, Esc, or click to continue');
+        box.onclick = () => { if (canDismiss()) ack(); };
         break;
       }
       case 'inventory': {
@@ -433,8 +644,8 @@ export class AgiGame {
           } else list.append(el('div', { textContent: `• ${it.name}` }));
         }
         box.append(list);
-        hint(modal.select ? 'Escape to cancel' : 'Press Enter or click to continue');
-        box.onclick = modal.select ? null : () => ack();
+        hint(modal.select ? 'Click an item or press Escape to cancel' : 'Press Enter, Esc, or click to continue');
+        box.onclick = modal.select ? null : () => { if (canDismiss()) ack(); };
         break;
       }
       case 'string':
@@ -444,10 +655,16 @@ export class AgiGame {
         if (owner && owner !== this.me) { hint(`Waiting for ${this.names[owner] ?? 'the other player'}…`); break; }
         const input = el<HTMLInputElement>('input', { className: 'prompt', type: modal.kind === 'number' ? 'number' : 'text', autocomplete: 'off' });
         if (modal.kind === 'string') input.maxLength = modal.len;
-        input.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') ack(input.value); });
-        box.append(input);
+        const submit = el<HTMLButtonElement>('button', { type: 'button', textContent: 'Submit', className: 'prompt-submit' });
+        submit.onclick = (e) => { e.stopPropagation(); ack(input.value); };
+        input.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') ack(input.value);
+        });
+        const row = el<HTMLDivElement>('div', { className: 'prompt-row' }, input, submit);
+        box.append(row);
         queueMicrotask(() => input.focus());
-        hint('Type your answer and press Enter');
+        hint('Type your answer and press Enter or Submit');
         break;
       }
     }
@@ -461,16 +678,25 @@ export class AgiGame {
     this.modalBox.onclick = null;
     this.claimBtn.disabled = false;
     this.cmdInput.disabled = !(this.frame?.accept ?? true);
-    if (!this.cmdInput.disabled) this.cmdInput.focus();
   }
 
   // ---- input ---------------------------------------------------------------------------------------------
 
   private keydown(e: KeyboardEvent): void {
+    this.synth.resume();
     if (this.modalId !== null) {
       if (this.modalKind === 'string' || this.modalKind === 'number') return;
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.net.send({ type: 'agi_ack', mid: this.modalId }); }
-      else if (e.key === 'Escape' && this.modalKind === 'inventory') this.net.send({ type: 'agi_ack', mid: this.modalId, value: 255 });
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.net.send({ type: 'agi_ack', mid: this.modalId, ...(this.modalKind === 'inventory' ? { value: 255 } : {}) });
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        if (performance.now() - this.modalOpenedAt >= MODAL_DEBOUNCE_MS) {
+          this.net.send({ type: 'agi_ack', mid: this.modalId });
+        }
+      }
       return;
     }
     if (ARROW_DIR[e.key]) {
@@ -478,15 +704,25 @@ export class AgiGame {
       if (!this.pressed.has(e.key)) { this.pressed.add(e.key); this.sendDir(); }
       return;
     }
+    if (e.key === 'F3' && this.frame?.accept && this.history.length > 0) {
+      e.preventDefault();
+      this.recallLastCommand();
+      return;
+    }
     const scan = FKEY_SCAN[e.key];
     if (scan !== undefined) { e.preventDefault(); this.net.send({ type: 'agi_key', ascii: 0, scan }); return; }
     if (e.key === 'Escape') { this.net.send({ type: 'agi_key', ascii: 27, scan: 1 }); return; }
     const typing = document.activeElement === this.cmdInput || document.activeElement === this.chatInput;
     if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
-    // "Press any key" screens: forward the key. Printable keys also start typing a command.
+
+    // In normal command-accept mode, printable keys focus cmdInput without dual-firing agi_key.
+    if (this.frame?.accept && !this.cmdInput.disabled && e.key.length === 1 && e.key !== ' ') {
+      this.cmdInput.focus();
+      return;
+    }
+    // "Press any key" / quiz screens (or Enter/Space): forward the key directly to the interpreter.
     const ascii = e.key === 'Enter' ? 13 : e.key === ' ' ? 32 : e.key.length === 1 ? e.key.charCodeAt(0) : 0;
     if (ascii) this.net.send({ type: 'agi_key', ascii, scan: 0 });
-    if (e.key.length === 1 && e.key !== ' ' && !this.cmdInput.disabled) this.cmdInput.focus();
   }
 
   private keyup(e: KeyboardEvent): void {
@@ -501,10 +737,13 @@ export class AgiGame {
   }
 
   private click(e: PointerEvent): void {
+    this.synth.resume();
+    if (document.activeElement === this.cmdInput || document.activeElement === this.chatInput) {
+      (document.activeElement as HTMLElement).blur();
+    }
     if (this.modalId !== null) return;
     const r = (e.currentTarget as HTMLCanvasElement).getBoundingClientRect();
-    const [nx, ny] = this.scene.unwarp((e.clientX - r.left) / this.zoom, (e.clientY - r.top) / this.zoom);
-    console.log('click native', Math.round(nx), Math.round(ny));
+    const [nx, ny] = this.scene.clientToNative(e.clientX - r.left, e.clientY - r.top, r.width, r.height);
     this.net.send({ type: 'agi_goto', x: nx / 2, y: ny });
   }
 }
