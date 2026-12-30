@@ -51,12 +51,12 @@ export type SessionState = z.infer<typeof StateSchema>;
 // ---- client -> server ------------------------------------------------------
 
 export const ClientMessageSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('hello'), code: z.string().optional(), name: z.string().optional() }).strict(),
-  z.object({ type: z.literal('input'), seq: z.number().int(), x: z.number(), y: z.number() }).strict(),
-  z.object({ type: z.literal('verb'), hotspotId: z.string(), verb: VerbSchema }).strict(),
-  z.object({ type: z.literal('chat'), text: z.string() }).strict(),
+  z.object({ type: z.literal('hello'), code: z.string().max(64).optional(), name: z.string().max(64).optional() }).strict(),
+  z.object({ type: z.literal('input'), seq: z.number().int().min(0), x: z.number().finite().min(-10000).max(10000), y: z.number().finite().min(-10000).max(10000) }).strict(),
+  z.object({ type: z.literal('verb'), hotspotId: z.string().max(128), verb: VerbSchema }).strict(),
+  z.object({ type: z.literal('chat'), text: z.string().max(CHAT_MAX * 2) }).strict(),
   z.object({ type: z.literal('pose'), anim: AnimSchema }).strict(),
-  z.object({ type: z.literal('choice'), hotspotId: z.string(), choice: z.string() }).strict(),
+  z.object({ type: z.literal('choice'), hotspotId: z.string().max(128), choice: z.string().max(128) }).strict(),
   // AGI mode
   z.object({ type: z.literal('agi_cmd'), text: z.string().max(160) }).strict(),
   z.object({ type: z.literal('agi_dir'), dir: z.number().int().min(0).max(8) }).strict(),
@@ -83,6 +83,7 @@ export const ServerMessageSchema = z.discriminatedUnion('type', [
       type: z.literal('patch'),
       players: z.record(z.string(), PlayerSchema.nullable()).optional(),
       flags: FlagsSchema.optional(),
+      reset: z.boolean().optional(),
       inventory: z.array(z.string()).optional(),
     })
     .strict(),

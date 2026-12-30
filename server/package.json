@@ -6,7 +6,7 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx test/agi.ts && tsx test/coop.ts && tsx test/smoke.ts"
+    "test": "tsx test/agi.ts && tsx test/coop.ts && tsx test/netcode.ts && tsx test/smoke.ts"
   },
   "dependencies": {
     "ws": "^8.22.0",

@@ -292,9 +292,14 @@ export class AgiInterp {
     return out;
   }
 
+  /** Controller bound to `(ascii, scan)` via set.key, if any. */
+  controllerForKey(ascii: number, scan: number): number | undefined {
+    return this.keyMap.get(`${ascii}:${scan}`) ?? this.keyMap.get(`${ascii}:0`) ?? this.keyMap.get(`0:${scan}`);
+  }
+
   /** Key event from the client (function keys etc.): maps through set.key and records have.key. */
   pressKey(ascii: number, scan: number): void {
-    const c = this.keyMap.get(`${ascii}:${scan}`) ?? this.keyMap.get(`${ascii}:0`) ?? this.keyMap.get(`0:${scan}`);
+    const c = this.controllerForKey(ascii, scan);
     // A key bound to a controller is consumed by that binding, so it does not also satisfy have.key().
     if (c !== undefined) { this.controllers.add(c); return; }
     this.keyHit = true;

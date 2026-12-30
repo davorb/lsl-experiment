@@ -88,6 +88,8 @@ export class Game {
   private loadingRoom: string | null = null;
   private canvas!: HTMLCanvasElement;
   private choiceSpot: string | null = null;
+  private ready = false;
+  private queue: ServerMessage[] = [];
 
   constructor(net: Net) {
     this.net = net;
@@ -105,9 +107,12 @@ export class Game {
   }
 
   /** Start from the welcome message that told the entry point this room runs the placeholder engine. */
-  begin(welcome: ServerMessage): void {
+  begin(welcome: ServerMessage, buffered: ServerMessage[] = [], closedEarly = false): void {
     this.ui.hideLobby();
-    void this.handle(welcome);
+    this.queue.push(...buffered);
+    void this.handle(welcome).then(() => {
+      if (closedEarly) this.ui.showError('Disconnected from server.');
+    });
   }
 
   private async boot(): Promise<void> {
@@ -126,6 +131,10 @@ export class Game {
   }
 
   private async handle(m: ServerMessage): Promise<void> {
+    if (m.type !== 'welcome' && m.type !== 'error' && !this.ready) {
+      this.queue.push(m);
+      return;
+    }
     switch (m.type) {
       case 'error':
         this.ui.showError(m.message);
@@ -139,11 +148,15 @@ export class Game {
         this.ui.setInventory(m.state.inventory);
         this.ui.setMeta(this.code, this.flags);
         for (const c of m.state.chat) this.ui.addChat(c);
+        this.ready = true;
         await this.enterRoom(this.players[this.me]!.roomId);
+        while (this.queue.length) await this.handle(this.queue.shift()!);
         break;
       }
       case 'patch': {
+        if (m.reset) this.flags = {};
         if (m.flags) { Object.assign(this.flags, m.flags); this.ui.setMeta(this.code, this.flags); }
+        else if (m.reset) this.ui.setMeta(this.code, this.flags);
         if (m.inventory) this.ui.setInventory(m.inventory);
         if (m.players) {
           for (const [id, p] of Object.entries(m.players)) {
@@ -152,7 +165,7 @@ export class Game {
           }
           const mine = this.players[this.me];
           if (mine && mine.roomId !== this.scene.room?.id && mine.roomId !== this.loadingRoom) await this.enterRoom(mine.roomId);
-          else this.scene.syncActors(this.players);
+          else if (!this.loadingRoom) this.scene.syncActors(this.players);
         }
         break;
       }
@@ -199,6 +212,8 @@ export class Game {
     } finally {
       this.loadingRoom = null;
     }
+    const latest = this.players[this.me]?.roomId;
+    if (latest && latest !== id && latest !== this.scene.room?.id) await this.enterRoom(latest);
   }
 
   private relayout(): void {

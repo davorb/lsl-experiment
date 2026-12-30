@@ -3,13 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { ClientMessageSchema, parseWith, type ServerMessage } from '../../shared/protocol';
+import { ClientMessageSchema, MAX_PLAYERS, parseWith, type ServerMessage } from '../../shared/protocol';
 import { CONTENT_DIR, ROOT } from './content';
+import { getClientIp } from './ip';
 import { Registry } from './session';
 
 const PORT = Number(process.env.PORT ?? 8787);
 const DIST = path.join(ROOT, 'client', 'dist');
 const MAX_CONNS_PER_IP = Math.max(1, Number(process.env.MAX_CONNS_PER_IP ?? 4) || 4);
+const MAX_TOTAL_CONNS = Math.max(MAX_PLAYERS * 2, Number(process.env.MAX_TOTAL_CONNS ?? 64) || 64);
 const HELLO_TIMEOUT_MS = 10_000;
 const RATE_LIMIT_PER_SEC = 40;
 const RATE_LIMIT_BURST = 80;
@@ -84,8 +86,10 @@ async function serveFile(
   }
 
   const stream = fs.createReadStream(file);
+  let gz: zlib.Gzip | null = null;
   const onError = () => {
     stream.destroy();
+    gz?.destroy();
     if (!res.headersSent) {
       res.writeHead(500, { ...BASE_HEADERS, 'content-type': 'text/plain' }).end('Internal Server Error');
     } else {
@@ -93,10 +97,13 @@ async function serveFile(
     }
   };
   stream.on('error', onError);
-  res.on('close', () => stream.destroy());
+  res.on('close', () => {
+    stream.destroy();
+    gz?.destroy();
+  });
 
   if (useGzip) {
-    const gz = zlib.createGzip();
+    gz = zlib.createGzip();
     gz.on('error', onError);
     stream.pipe(gz).pipe(res);
   } else {
@@ -184,96 +191,131 @@ const wss = new WebSocketServer({
 });
 const alive = new WeakSet<WebSocket>();
 const connsByIp = new Map<string, number>();
-
-function isPrivateOrLoopback(ip: string): boolean {
-  const clean = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
-  if (clean === '::1' || clean.startsWith('127.') || clean.startsWith('10.') || clean.startsWith('192.168.')) return true;
-  if (clean.startsWith('fc') || clean.startsWith('fd')) return true;
-  const m = /^172\.(\d+)\./.exec(clean);
-  if (m) {
-    const octet = Number(m[1]);
-    return octet >= 16 && octet <= 31;
-  }
-  return false;
-}
-
-function getClientIp(req: http.IncomingMessage): string {
-  const remote = req.socket.remoteAddress ?? 'unknown';
-  const trustProxy = Boolean(process.env.TRUST_PROXY) || isPrivateOrLoopback(remote);
-  if (trustProxy) {
-    const xff = req.headers['x-forwarded-for'];
-    const first = (Array.isArray(xff) ? xff[0] : xff)?.split(',')[0]?.trim();
-    if (first) return first;
-  }
-  return remote;
-}
+let totalConns = 0;
 
 // Evict half-open / backgrounded sockets so dropped clients don't eat player slots or hold Larry.
 const heartbeat = setInterval(() => {
   for (const ws of wss.clients) {
     if (!alive.has(ws)) { ws.terminate(); continue; }
+    if (ws.readyState !== ws.OPEN) { ws.terminate(); continue; }
     alive.delete(ws);
-    ws.ping();
+    try {
+      ws.ping(undefined, undefined, (err) => { if (err) ws.terminate(); });
+    } catch {
+      ws.terminate();
+    }
   }
 }, 30_000);
 heartbeat.unref();
 
 function reply(ws: WebSocket, msg: ServerMessage): void {
-  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
+  if (ws.readyState !== ws.OPEN) return;
+  try {
+    ws.send(JSON.stringify(msg), (err) => { if (err) ws.terminate(); });
+  } catch {
+    ws.terminate();
+  }
 }
 
-wss.on('connection', (ws, req) => {
-  const ip = getClientIp(req);
-  const currentIpConns = connsByIp.get(ip) ?? 0;
-  if (currentIpConns >= MAX_CONNS_PER_IP) {
-    reply(ws, { type: 'error', message: 'Too many connections from your IP.' });
-    ws.close(1008, 'Too many connections');
-    return;
+function rejectAndClose(ws: WebSocket, message: string, reason: string): void {
+  reply(ws, { type: 'error', message });
+  try {
+    ws.close(1008, reason);
+  } catch {
+    ws.terminate();
   }
-  connsByIp.set(ip, currentIpConns + 1);
+  // Ensure unresponsive peers that ignore the Close frame are still evicted promptly.
+  const kill = setTimeout(() => {
+    if (ws.readyState !== ws.CLOSED) ws.terminate();
+  }, 2_000);
+  kill.unref();
+}
 
-  alive.add(ws);
-  ws.on('pong', () => alive.add(ws));
+wss.on('error', (err) => {
+  console.error('[ws] server error:', err);
+});
+
+server.on('error', (err) => {
+  console.error('[http] server error:', err);
+});
+
+wss.on('connection', (ws, req) => {
   let session: ReturnType<Registry['global']> = null;
   let playerId: string | null = null;
   let closed = false;
+  let counted = false;
+  let helloTimer: NodeJS.Timeout | null = null;
+  const ip = getClientIp(req);
 
-  // Token bucket rate limiter per socket (runs before JSON.parse + Zod).
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (helloTimer) { clearTimeout(helloTimer); helloTimer = null; }
+    if (counted) {
+      counted = false;
+      totalConns = Math.max(0, totalConns - 1);
+      const left = (connsByIp.get(ip) ?? 1) - 1;
+      if (left <= 0) connsByIp.delete(ip);
+      else connsByIp.set(ip, left);
+    }
+    if (session && playerId) session.leave(playerId);
+  };
+
+  // Attach error/close handlers immediately so rejected sockets can never emit an uncaught 'error'.
+  ws.on('close', cleanup);
+  ws.on('error', () => {
+    cleanup();
+    ws.terminate();
+  });
+
+  if (shuttingDown || totalConns >= MAX_TOTAL_CONNS) {
+    rejectAndClose(ws, 'Server is busy. Try again shortly.', 'Server busy');
+    return;
+  }
+
+  const currentIpConns = connsByIp.get(ip) ?? 0;
+  if (currentIpConns >= MAX_CONNS_PER_IP) {
+    rejectAndClose(ws, 'Too many connections from your IP.', 'Too many connections');
+    return;
+  }
+  totalConns++;
+  connsByIp.set(ip, currentIpConns + 1);
+  counted = true;
+
+  alive.add(ws);
+  ws.on('pong', () => alive.add(ws));
+
+  // Token bucket rate limiter per socket (runs before binary check, JSON.parse, and Zod).
   let tokens = RATE_LIMIT_BURST;
   let lastRefill = Date.now();
   let floodDrops = 0;
 
   // Terminate sockets that never complete `hello` so zombie connections cannot pile up.
-  const helloTimer = setTimeout(() => {
+  helloTimer = setTimeout(() => {
     if (!session) ws.terminate();
   }, HELLO_TIMEOUT_MS);
   helloTimer.unref();
 
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    clearTimeout(helloTimer);
-    const left = (connsByIp.get(ip) ?? 1) - 1;
-    if (left <= 0) connsByIp.delete(ip);
-    else connsByIp.set(ip, left);
-    if (session && playerId) session.leave(playerId);
-  };
-
   ws.on('message', (data, isBinary) => {
-    alive.add(ws);
-    if (isBinary) return;
-
     const now = Date.now();
     const elapsedSec = Math.max(0, (now - lastRefill) / 1000);
     lastRefill = now;
     tokens = Math.min(RATE_LIMIT_BURST, tokens + elapsedSec * RATE_LIMIT_PER_SEC);
     if (tokens < 1) {
       floodDrops++;
-      if (floodDrops >= RATE_LIMIT_KILL_DROPS) ws.close(1008, 'Rate limit exceeded');
+      if (floodDrops >= RATE_LIMIT_KILL_DROPS) {
+        if (floodDrops === RATE_LIMIT_KILL_DROPS) {
+          rejectAndClose(ws, 'Rate limit exceeded.', 'Rate limit exceeded');
+        } else if (floodDrops >= RATE_LIMIT_KILL_DROPS + 20) {
+          ws.terminate();
+        }
+      }
       return;
     }
     tokens -= 1;
     if (floodDrops > 0) floodDrops = Math.max(0, floodDrops - 1);
+    alive.add(ws);
+    if (isBinary) return;
 
     const msg = parseWith(ClientMessageSchema, data.toString());
     if (!msg) return; // unknown fields / bad shape: drop, never crash
@@ -281,22 +323,22 @@ wss.on('connection', (ws, req) => {
     if (msg.type === 'hello') {
       if (session) return;
       const s = registry.global();
-      if (!s) return reply(ws, { type: 'error', message: 'Server is not ready.' });
+      if (!s) {
+        rejectAndClose(ws, 'Server is not ready.', 'Server not ready');
+        return;
+      }
       const joined = s.join(ws, msg.name);
-      if (typeof joined === 'string') return reply(ws, { type: 'error', message: joined });
-      clearTimeout(helloTimer);
+      if (typeof joined === 'string') {
+        rejectAndClose(ws, joined, joined.slice(0, 64));
+        return;
+      }
+      if (helloTimer) { clearTimeout(helloTimer); helloTimer = null; }
       session = s;
       playerId = joined.id;
       return;
     }
     if (!session || !playerId) return;
     session.handle(playerId, msg);
-  });
-
-  ws.on('close', cleanup);
-  ws.on('error', () => {
-    cleanup();
-    ws.terminate();
   });
 });
 

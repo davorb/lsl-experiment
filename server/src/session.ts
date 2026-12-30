@@ -11,7 +11,7 @@ import { itemLookText, loadIndex, loadRoom, makeText, runScript, type ScriptCont
 
 const WALK_SPEED = 70; // native px/s at scale 1.0
 const EXPIRY_MS = 10 * 60 * 1000;
-const MAX_SESSIONS = 200;
+const INPUT_COOLDOWN_MS = 50;
 const BACKPRESSURE_DROP_BYTES = 256 * 1024;
 const BACKPRESSURE_KILL_BYTES = 2 * 1024 * 1024;
 const RESERVED_NAMES = new Set(['game']);
@@ -25,9 +25,12 @@ interface Conn {
   path: Pt[];
   pendingExit: Exit | null;
   pendingVerb: { hotspotId: string; verb: Verb } | null;
+  pendingChoices: { hotspotId: string; choices: Set<string> } | null;
   seq: number;
   lastChat: number;
+  lastInput: number;
   dirty: boolean; // moved or changed anim this tick
+  staleMoves: boolean;
 }
 
 export class Session {
@@ -54,23 +57,35 @@ export class Session {
     return this.conns.size;
   }
 
-  private sendRaw(c: Conn, raw: string, opts?: { droppable?: boolean }): void {
-    if (c.ws.readyState !== c.ws.OPEN) return;
+  private sendRaw(c: Conn, raw: string, opts?: { droppable?: boolean; isMove?: boolean }): boolean {
+    if (c.ws.readyState !== c.ws.OPEN) return false;
     const buffered = c.ws.bufferedAmount ?? 0;
     if (buffered > BACKPRESSURE_KILL_BYTES) {
       if (typeof c.ws.terminate === 'function') c.ws.terminate();
-      return;
+      return false;
     }
-    if (opts?.droppable && buffered > BACKPRESSURE_DROP_BYTES) return;
-    c.ws.send(raw);
+    if (opts?.droppable && buffered > BACKPRESSURE_DROP_BYTES) {
+      if (opts.isMove) c.staleMoves = true;
+      return false;
+    }
+    try {
+      c.ws.send(raw, (err) => {
+        if (err && typeof c.ws.terminate === 'function') c.ws.terminate();
+      });
+      return true;
+    } catch {
+      if (typeof c.ws.terminate === 'function') c.ws.terminate();
+      return false;
+    }
   }
-  private send(c: Conn, msg: ServerMessage): void {
-    this.sendRaw(c, JSON.stringify(msg));
+  private send(c: Conn, msg: ServerMessage): boolean {
+    return this.sendRaw(c, JSON.stringify(msg));
   }
   private broadcast(msg: ServerMessage, except?: string, droppable = false): void {
     const text = JSON.stringify(msg);
+    const isMove = msg.type === 'move';
     for (const c of this.conns.values()) {
-      if (c.id !== except) this.sendRaw(c, text, { droppable });
+      if (c.id !== except) this.sendRaw(c, text, { droppable, isMove });
     }
   }
 
@@ -105,7 +120,7 @@ export class Session {
     const id = `p${this.nextId++}`;
     const [x, y] = this.spawnPoint(this.startRoom);
     const c: Conn = {
-      id, ws, path: [], pendingExit: null, pendingVerb: null, seq: 0, lastChat: 0, dirty: false,
+      id, ws, path: [], pendingExit: null, pendingVerb: null, pendingChoices: null, seq: 0, lastChat: 0, lastInput: 0, dirty: false, staleMoves: false,
       p: { name: this.uniqueName(wantedName), x, y, facing: 'down', roomId: this.startRoom, anim: 'idle' },
     };
     this.hostId ??= id;
@@ -118,10 +133,12 @@ export class Session {
 
   leave(id: string): void {
     if (!this.conns.delete(id)) return;
+    if (this.hostId === id) this.hostId = this.conns.keys().next().value ?? null;
     this.broadcast({ type: 'patch', players: { [id]: null } });
     if (this.conns.size === 0) {
       if (this.timer) { clearInterval(this.timer); this.timer = null; }
       this.expiry = setTimeout(() => this.onDead(this.code), EXPIRY_MS);
+      this.expiry.unref();
     }
   }
 
@@ -138,9 +155,14 @@ export class Session {
     for (const c of this.conns.values()) {
       const [x, y] = this.spawnPoint(this.startRoom);
       c.path = [];
+      c.pendingExit = null;
+      c.pendingVerb = null;
+      c.pendingChoices = null;
+      c.dirty = false;
+      c.staleMoves = false;
       c.p = { ...c.p, roomId: this.startRoom, x, y, anim: 'idle' };
     }
-    this.broadcast({ type: 'patch', flags: this.flags, inventory: this.inventory, players: Object.fromEntries([...this.conns.values()].map((c) => [c.id, c.p])) });
+    this.broadcast({ type: 'patch', reset: true, flags: this.flags, inventory: this.inventory, players: Object.fromEntries([...this.conns.values()].map((c) => [c.id, c.p])) });
     this.announce('The game has restarted.');
   }
 
@@ -161,9 +183,13 @@ export class Session {
     const c = this.conns.get(id);
     const lr = c && loadRoom(c.p.roomId);
     if (!c || !lr || !Number.isFinite(tx) || !Number.isFinite(ty)) return;
+    const now = Date.now();
+    if (now - c.lastInput < INPUT_COOLDOWN_MS) return;
+    c.lastInput = now;
     c.seq = seq;
     c.pendingExit = null;
     c.pendingVerb = null;
+    c.pendingChoices = null;
     // Clicking an exit walks to the nearest walkable point, then leaves on arrival.
     const exit = lr.room.exits.find((e) => inRect(tx, ty, e.rect) && this.exitOpen(e.requires));
     if (exit) c.pendingExit = { to: exit.to, spawn: exit.spawn };
@@ -211,7 +237,20 @@ export class Session {
         c.dirty = false;
       }
     }
-    if (Object.keys(moves).length) this.broadcast({ type: 'move', t: Date.now(), players: moves }, undefined, true);
+    if (Object.keys(moves).length) {
+      const hasStop = Object.values(moves).some((m) => m.anim !== 'walk');
+      this.broadcast({ type: 'move', t: Date.now(), players: moves }, undefined, !hasStop);
+    }
+    // Re-sync any client that previously dropped a move packet once its buffer drains.
+    for (const c of this.conns.values()) {
+      if (!c.staleMoves || c.ws.readyState !== c.ws.OPEN) continue;
+      if ((c.ws.bufferedAmount ?? 0) > BACKPRESSURE_DROP_BYTES) continue;
+      const all: Record<string, { x: number; y: number; facing: Facing; anim: Player['anim']; seq: number }> = {};
+      for (const o of this.conns.values()) {
+        all[o.id] = { x: o.p.x, y: o.p.y, facing: o.p.facing, anim: o.p.anim, seq: o.seq };
+      }
+      if (this.send(c, { type: 'move', t: Date.now(), players: all })) c.staleMoves = false;
+    }
   }
 
   private changeRoom(c: Conn, to: Exit): void {
@@ -220,6 +259,7 @@ export class Session {
     c.path = [];
     c.pendingExit = null;
     c.pendingVerb = null;
+    c.pendingChoices = null;
     c.p = { ...c.p, roomId: to.to, x: to.spawn[0], y: to.spawn[1], anim: 'idle' };
     c.dirty = false;
     this.broadcast({ type: 'patch', players: { [c.id]: c.p } });
@@ -259,12 +299,16 @@ export class Session {
   /** Answer to a dialogue `choices` list from an earlier result. */
   async choose(id: string, hotspotId: string, choice: string): Promise<void> {
     const c = this.conns.get(id);
-    if (c) await this.exec(c, hotspotId, 'choose', choice);
+    if (!c || !c.pendingChoices) return;
+    if (c.pendingChoices.hotspotId !== hotspotId || !c.pendingChoices.choices.has(choice)) return;
+    c.pendingChoices = null;
+    await this.exec(c, hotspotId, 'choose', choice);
   }
 
   private async exec(c: Conn, hotspotId: string, verb: Verb | 'choose', choice?: string): Promise<void> {
     const id = c.id;
-    const lr = loadRoom(c.p.roomId);
+    const startRoom = c.p.roomId;
+    const lr = loadRoom(startRoom);
     const hs = lr?.room.hotspots.find((h) => h.id === hotspotId);
     if (!lr || !hs) return;
     let say: string | undefined;
@@ -272,13 +316,15 @@ export class Session {
     let go: { room: string; spawn: Pt } | undefined;
     try {
       const ctx: ScriptContext = {
-        state: structuredClone({ roomId: c.p.roomId, players: this.state(c.p.roomId).players, flags: this.flags, inventory: this.inventory }),
+        state: structuredClone({ roomId: startRoom, players: this.state(startRoom).players, flags: this.flags, inventory: this.inventory }),
         actorId: id,
         hotspotId,
         choice,
         text: makeText(this.flags),
       };
       const res = hs.script ? await runScript(hs.script, verb, ctx) : undefined;
+      // Player may have disconnected or changed rooms while an async script ran.
+      if (!this.conns.has(id) || c.p.roomId !== startRoom) return;
       if (res) {
         say = res.say;
         choices = res.choices;
@@ -303,7 +349,13 @@ export class Session {
       }
     } catch (err) {
       console.error(`script ${hs.script} (${verb}) failed:`, err);
+      if (!this.conns.has(id)) return;
       say = 'Something goes wrong.';
+    }
+    if (choices?.length) {
+      c.pendingChoices = { hotspotId, choices: new Set(choices.map((ch) => ch.id)) };
+    } else {
+      c.pendingChoices = null;
     }
     if (say === undefined && go && !choices) { this.changeRoom(c, { to: go.room, spawn: go.spawn }); return; }
     if (say === '' && !choices) { if (go) this.changeRoom(c, { to: go.room, spawn: go.spawn }); return; }
@@ -336,8 +388,9 @@ export class Session {
   }
 }
 
+const rawResetMs = Number(process.env.LSL_RESET_MS);
 /** How often the shared game starts over, and how long before that players are warned. */
-export const RESET_EVERY_MS = Number(process.env.LSL_RESET_MS) || 2 * 60 * 60 * 1000;
+export const RESET_EVERY_MS = Number.isFinite(rawResetMs) && rawResetMs > 0 ? Math.max(10_000, rawResetMs) : 2 * 60 * 60 * 1000;
 const RESET_WARN_MS = Math.min(5 * 60 * 1000, RESET_EVERY_MS / 2);
 const GLOBAL = 'GAME';
 

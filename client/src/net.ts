@@ -2,6 +2,7 @@ import type { ClientMessage, ServerMessage } from '../../shared/protocol';
 
 export class Net {
   private ws: WebSocket | null = null;
+  private cancelPending: (() => void) | null = null;
   onMessage: (m: ServerMessage) => void = () => {};
   onClose: () => void = () => {};
 
@@ -16,9 +17,15 @@ export class Net {
     }
   }
 
-  connect(): Promise<void> {
+  close(): void {
+    this.cancelPending?.();
+    this.cancelPending = null;
     this.detachAndClose(this.ws);
     this.ws = null;
+  }
+
+  connect(): Promise<void> {
+    this.close();
 
     return new Promise((resolve, reject) => {
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -30,10 +37,14 @@ export class Net {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (this.cancelPending === cancel) this.cancelPending = null;
         this.detachAndClose(ws);
         if (this.ws === ws) this.ws = null;
         reject(err);
       };
+
+      const cancel = () => fail(new Error('Connection attempt cancelled.'));
+      this.cancelPending = cancel;
 
       // A proxy can leave a socket "connecting" forever while the server is down: give up after 4s.
       const timer = setTimeout(() => {
@@ -44,11 +55,13 @@ export class Net {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (this.cancelPending === cancel) this.cancelPending = null;
         resolve();
       };
       ws.onerror = () => fail(new Error('Could not reach the server.'));
       ws.onclose = () => {
         clearTimeout(timer);
+        if (this.cancelPending === cancel) this.cancelPending = null;
         if (!settled) {
           settled = true;
           if (this.ws === ws) this.ws = null;
@@ -61,7 +74,7 @@ export class Net {
         }
       };
       ws.onmessage = (e) => {
-        if (typeof e.data !== 'string') return;
+        if (this.ws !== ws || typeof e.data !== 'string') return;
         let json: unknown;
         try {
           json = JSON.parse(e.data);
@@ -79,6 +92,11 @@ export class Net {
   }
 
   send(msg: ClientMessage): void {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify(msg));
+    } catch {
+      /* socket closing */
+    }
   }
 }

@@ -2,7 +2,7 @@ import { AgiGame } from './agi/game';
 import { Synth } from './agi/sound';
 import { Lobby } from './lobby';
 import { Net } from './net';
-import type { ClientMessage } from '../../shared/protocol';
+import type { ClientMessage, ServerMessage } from '../../shared/protocol';
 
 const net = new Net();
 const synth = new Synth();
@@ -24,29 +24,49 @@ function showFatalError(msg: string): void {
   app.replaceChildren(box);
 }
 
+let joinGen = 0;
+
 const lobby: Lobby = new Lobby(async (name) => {
+  const myGen = ++joinGen;
+  let serverErrorShown = false;
+  lobby.setBusy(true);
   synth.unlock(); // the join click is the user gesture browsers require for audio
   try {
     await net.connect();
   } catch (e) {
+    if (myGen !== joinGen) return;
     lobby.showError(e instanceof Error ? e.message : 'Connection failed.');
     return;
   }
-  net.onClose = () => lobby.showError('Disconnected from server.');
+  if (myGen !== joinGen) return;
+  net.onClose = () => {
+    if (!serverErrorShown) lobby.showError('Disconnected from server.');
+  };
   // The first reply tells us which engine this room runs.
   net.onMessage = (m) => {
-    if (m.type === 'error') { lobby.showError(m.message); return; }
+    if (m.type === 'error') {
+      serverErrorShown = true;
+      lobby.showError(m.message);
+      return;
+    }
     if (m.type === 'agi_welcome') {
       lobby.destroy();
-      new AgiGame(net, synth, m.playerId, m.chat).start().catch((err: unknown) => {
+      new AgiGame(net, synth, m.playerId, m.chat, name || undefined).start().catch((err: unknown) => {
         console.error('AgiGame start failed', err);
         showFatalError(err instanceof Error ? err.message : 'Failed to initialize WebGL renderer.');
       });
     } else if (m.type === 'welcome') {
       lobby.destroy();
-      // Lazy-load legacy placeholder mode so AGI mode never pays for it in the initial bundle.
+      // Buffer messages arriving while the lazy legacy module downloads so nothing is dropped.
+      const pending: ServerMessage[] = [];
+      let closedEarly = false;
+      net.onMessage = (next) => pending.push(next);
+      net.onClose = () => { closedEarly = true; };
       import('./game')
-        .then(({ Game }) => { new Game(net).begin(m); })
+        .then(({ Game }) => {
+          const game = new Game(net);
+          game.begin(m, pending, closedEarly);
+        })
         .catch((err: unknown) => {
           console.error('Legacy Game load failed', err);
           showFatalError(err instanceof Error ? err.message : 'Failed to load game module.');

@@ -41,6 +41,8 @@ export class AgiGame {
   private names: Record<string, string> = {};
   private modalId: number | null = null;
   private modalKind: AgiModal['kind'] | null = null;
+  private modalOwnerLocked = false;
+  private modalOwner: string | null = null;
   private modalOpenedAt = 0;
   private zoom = 2;
   private appliedZoom = -1;
@@ -81,9 +83,11 @@ export class AgiGame {
   private loadShown = 0;
   private loadTimer = 0;
 
-  constructor(private net: Net, private synth: Synth, private me: string, chat: ChatEntry[]) {
+  constructor(private net: Net, private synth: Synth, private me: string, chat: ChatEntry[], private wantedName?: string) {
     this.net.onMessage = (m) => this.handle(m);
-    this.net.onClose = () => void this.reconnect();
+    this.net.onClose = () => {
+      if (!this.terminalError) void this.reconnect();
+    };
     for (const c of chat) this.addChat(c);
   }
 
@@ -138,7 +142,12 @@ export class AgiGame {
     const mute = el<HTMLButtonElement>('button', { type: 'button', textContent: '♪ on', title: 'Toggle music' });
     mute.onclick = () => { this.synth.setMuted(!this.synth.muted); mute.textContent = this.synth.muted ? '♪ off' : '♪ on'; };
     mute.className = 'mute';
-    this.claimBtn.onclick = () => { this.synth.resume(); if (this.modalId === null) this.net.send({ type: 'agi_claim' }); };
+    this.claimBtn.onclick = () => {
+      this.synth.resume();
+      if (this.modalId === null || (this.modalOwnerLocked && this.modalOwner !== this.me)) {
+        this.net.send({ type: 'agi_claim' });
+      }
+    };
     this.claimBtn.style.display = 'none';
     verbs.append(this.claimBtn, mute);
 
@@ -363,8 +372,8 @@ export class AgiGame {
     if (retry) {
       const btn = el<HTMLButtonElement>('button', { type: 'button', textContent: 'Retry', className: 'retry' });
       btn.onclick = () => {
-        this.reconnecting = false;
-        void this.reconnect();
+        this.terminalError = false;
+        void this.reconnect(true);
       };
       this.banner.append(' ', btn);
     }
@@ -377,21 +386,33 @@ export class AgiGame {
   }
 
   private reconnecting = false;
-  private async reconnect(): Promise<void> {
-    if (this.reconnecting) return;
+  private reconnectGen = 0;
+  private terminalError = false;
+  private async reconnect(immediate = false): Promise<void> {
+    if (this.reconnecting && !immediate) return;
+    const myGen = ++this.reconnectGen;
     this.reconnecting = true;
+    this.terminalError = false;
+    this.queue.length = 0;
     this.synth.stop();
     this.pressed.clear();
     this.lastDir = 0;
     this.showBanner('Connection lost. Reconnecting…');
     this.closeModal();
     for (let attempt = 0; ; attempt++) {
-      await new Promise((r) => setTimeout(r, Math.min(5000, 1000 + attempt * 500)));
+      if (myGen !== this.reconnectGen) return;
+      if (!immediate || attempt > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(5000, 1000 + attempt * 500)));
+        if (myGen !== this.reconnectGen) return;
+      }
       try {
         await this.net.connect();
       } catch { continue; }
-      let name: string | undefined;
-      try { name = localStorage.getItem('lsl.name') || undefined; } catch { /* storage unavailable */ }
+      if (myGen !== this.reconnectGen) return;
+      let name = this.wantedName;
+      if (!name) {
+        try { name = localStorage.getItem('lsl.name') || undefined; } catch { /* storage unavailable */ }
+      }
       this.net.send({ type: 'hello', name });
       this.reconnecting = false;
       return;
@@ -406,14 +427,27 @@ export class AgiGame {
     switch (m.type) {
       case 'agi_welcome':
         this.me = m.playerId;
+        this.terminalError = false;
         this.pressed.clear();
         this.lastDir = 0;
+        this.statusSig = '';
+        this.rosterSig = '';
+        this.textsSig = '';
+        this.closeModal();
         for (const k of Object.keys(this.names)) delete this.names[k];
         this.hideBanner();
         break;
+      case 'welcome':
+        // Server restarted into a different engine mode: reload to switch cleanly.
+        location.reload();
+        break;
       case 'agi_pic': {
-        const { visual, priority } = decodePicBuffers(b64(m.packed));
-        this.scene.setPicture(visual, priority, m.version);
+        try {
+          const { visual, priority } = decodePicBuffers(b64(m.packed));
+          this.scene.setPicture(visual, priority, m.version);
+        } catch {
+          console.warn('dropped malformed agi_pic');
+        }
         break;
       }
       case 'agi_frame': this.onFrame(m.frame); break;
@@ -432,7 +466,9 @@ export class AgiGame {
         break;
       }
       case 'error':
+        this.reconnectGen++;
         this.reconnecting = false;
+        this.terminalError = true;
         this.showBanner(m.message || 'Server error.', true);
         break;
       default: break;
@@ -464,7 +500,8 @@ export class AgiGame {
     const claimDisplay = !isLarry && f.egoOwner !== null ? '' : 'none';
     if (this.claimBtn.style.display !== claimDisplay) this.claimBtn.style.display = claimDisplay;
     const modalOpen = this.modalId !== null;
-    if (this.claimBtn.disabled !== modalOpen) this.claimBtn.disabled = modalOpen;
+    const claimDisabled = modalOpen && !(this.modalOwnerLocked && this.modalOwner !== this.me);
+    if (this.claimBtn.disabled !== claimDisabled) this.claimBtn.disabled = claimDisabled;
     const cmdDisabled = !f.accept || modalOpen;
     if (this.cmdInput.disabled !== cmdDisabled) this.cmdInput.disabled = cmdDisabled;
     const keysDisplay = !f.accept && !modalOpen ? 'flex' : 'none';
@@ -604,11 +641,13 @@ export class AgiGame {
   private openModal(mid: number, modal: AgiModal, owner: string | null): void {
     this.modalId = mid;
     this.modalKind = modal.kind;
+    this.modalOwnerLocked = modal.kind === 'string' || modal.kind === 'number' || (modal.kind === 'inventory' && modal.select);
+    this.modalOwner = owner;
     this.modalOpenedAt = performance.now();
     this.pressed.clear();
     this.lastDir = 0;
     this.cmdInput.disabled = true;
-    this.claimBtn.disabled = true;
+    this.claimBtn.disabled = !(this.modalOwnerLocked && owner !== this.me);
     const box = this.modalBox;
     const ack = (value?: string | number) => this.net.send({ type: 'agi_ack', mid, value });
     const canDismiss = () => performance.now() - this.modalOpenedAt >= MODAL_DEBOUNCE_MS;
@@ -635,16 +674,23 @@ export class AgiGame {
       case 'inventory': {
         body.textContent = modal.select ? 'Select an item:' : 'You are carrying:';
         const list = el<HTMLDivElement>('div', { className: 'choices' });
+        const canSelect = modal.select && (!owner || owner === this.me);
         if (!modal.items.length) list.append(el('div', { textContent: '(nothing)' }));
         for (const it of modal.items) {
-          if (modal.select) {
+          if (canSelect) {
             const b = el<HTMLButtonElement>('button', { type: 'button', textContent: it.name });
             b.onclick = (e) => { e.stopPropagation(); ack(it.id); };
             list.append(b);
           } else list.append(el('div', { textContent: `• ${it.name}` }));
         }
         box.append(list);
-        hint(modal.select ? 'Click an item or press Escape to cancel' : 'Press Enter, Esc, or click to continue');
+        hint(
+          modal.select
+            ? canSelect
+              ? 'Click an item or press Escape to cancel'
+              : `Waiting for ${this.names[owner!] ?? 'the other player'}…`
+            : 'Press Enter, Esc, or click to continue',
+        );
         box.onclick = modal.select ? null : () => { if (canDismiss()) ack(); };
         break;
       }
@@ -674,6 +720,8 @@ export class AgiGame {
   private closeModal(): void {
     this.modalId = null;
     this.modalKind = null;
+    this.modalOwnerLocked = false;
+    this.modalOwner = null;
     this.modalBox.style.display = 'none';
     this.modalBox.onclick = null;
     this.claimBtn.disabled = false;

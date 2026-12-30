@@ -46,6 +46,11 @@ const DISRUPTIVE_CMD = /^(restart|quit|exit|bye|pause|save|restore|boss|slowest)
 /** Menu item titles blocked in multiplayer so nobody can reset/freeze/slow the shared game. */
 const DISRUPTIVE_MENU = /\b(restart|quit|save|restore|pause|boss|slowest)\b/i;
 
+function envFlag(name: string): boolean {
+  const v = process.env[name]?.trim().toLowerCase();
+  return Boolean(v && v !== '0' && v !== 'false' && v !== 'no' && v !== 'off');
+}
+
 function normalizeCmd(raw: string): string {
   let s = raw.replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
   while (/^(the|a|an|please)\s+/i.test(s)) s = s.replace(/^(the|a|an|please)\s+/i, '');
@@ -78,6 +83,8 @@ interface Conn {
   claimTokens: number;
   lastClaimRefill: number;
   lastHints: Map<string, number>;
+  staleFrame: boolean;
+  staleMenus: boolean;
   avatar: Avatar;
 }
 
@@ -115,7 +122,7 @@ export class AgiSession {
   constructor(readonly code: string, res: AgiResources, private onDead: (code: string) => void) {
     this.interp = new AgiInterp(res);
     this.interp.isMultiplayer = false;
-    if (process.env.LSL_SKIP_INTRO) this.skipIntro();
+    if (envFlag('LSL_SKIP_INTRO')) this.skipIntro();
   }
 
   /** Dev aid: use the game's own restart path (flag 6) to skip the title and age quiz and start in room 11. */
@@ -143,22 +150,34 @@ export class AgiSession {
 
   // ---- connections ------------------------------------------------------------------------
 
-  private sendRaw(c: Conn, raw: string, opts?: { droppable?: boolean }): void {
-    if (c.ws.readyState !== c.ws.OPEN) return;
+  private sendRaw(c: Conn, raw: string, opts?: { droppable?: boolean; isFrame?: boolean; hasMenus?: boolean }): boolean {
+    if (c.ws.readyState !== c.ws.OPEN) return false;
     const buffered = c.ws.bufferedAmount ?? 0;
     if (buffered > BACKPRESSURE_KILL_BYTES) {
       if (typeof c.ws.terminate === 'function') c.ws.terminate();
-      return;
+      return false;
     }
-    if (opts?.droppable && buffered > BACKPRESSURE_DROP_BYTES) return;
-    c.ws.send(raw);
+    if (opts?.droppable && buffered > BACKPRESSURE_DROP_BYTES) {
+      if (opts.isFrame) c.staleFrame = true;
+      if (opts.hasMenus) c.staleMenus = true;
+      return false;
+    }
+    try {
+      c.ws.send(raw, (err) => {
+        if (err && typeof c.ws.terminate === 'function') c.ws.terminate();
+      });
+      return true;
+    } catch {
+      if (typeof c.ws.terminate === 'function') c.ws.terminate();
+      return false;
+    }
   }
 
-  private send(c: Conn, msg: ServerMessage, opts?: { droppable?: boolean }): void {
-    this.sendRaw(c, JSON.stringify(msg), opts);
+  private send(c: Conn, msg: ServerMessage, opts?: { droppable?: boolean }): boolean {
+    return this.sendRaw(c, JSON.stringify(msg), opts);
   }
 
-  private broadcastRaw(raw: string, opts?: { droppable?: boolean; except?: string }): void {
+  private broadcastRaw(raw: string, opts?: { droppable?: boolean; except?: string; isFrame?: boolean; hasMenus?: boolean }): void {
     for (const c of this.conns.values()) {
       if (opts?.except && c.id === opts.except) continue;
       this.sendRaw(c, raw, opts);
@@ -235,6 +254,8 @@ export class AgiSession {
       claimTokens: CLAIM_BURST,
       lastClaimRefill: now,
       lastHints: new Map(),
+      staleFrame: false,
+      staleMenus: false,
       avatar: this.avatarAtEgo(),
     };
     this.conns.set(id, c);
@@ -247,6 +268,7 @@ export class AgiSession {
     this.send(c, { type: 'agi_welcome', playerId: id, chat: this.chat });
     this.broadcastPlayers();
     this.send(c, this.buildPicMessage());
+    if (this.conns.size === 1) this.sentPicVersion = this.interp.picVersion;
     // Music is broadcast once when the game starts it, so a late joiner (or a reload) gets the current
     // sound here; it restarts from the top rather than from where everyone else is.
     if (this.interp.sound) this.send(c, { type: 'agi_sound', n: this.interp.sound.n });
@@ -283,8 +305,10 @@ export class AgiSession {
       this.owner = this.pickMostActiveOwner();
       this.ownerSince = Date.now();
       this.lastOwnerAct = 0;
-      // Re-broadcast an active modal with the new owner so prompts never deadlock.
+      // Re-broadcast an active modal with the new owner and refresh its timer so prompts never deadlock.
       if (this.modal && this.conns.size > 0) {
+        this.modal.openedAt = Date.now();
+        this.armModalTimer(this.modal);
         this.broadcast({ type: 'agi_modal', mid: this.modal.mid, modal: this.modal.modal as AgiModal, owner: this.owner });
       }
     }
@@ -292,6 +316,7 @@ export class AgiSession {
       if (this.timer) { clearInterval(this.timer); this.timer = null; }
       if (this.modal?.timer) { clearTimeout(this.modal.timer); this.modal.timer = null; }
       this.expiry = setTimeout(() => this.onDead(this.code), EXPIRY_MS);
+      this.expiry.unref();
       return;
     }
     this.broadcastPlayers();
@@ -300,9 +325,32 @@ export class AgiSession {
 
   /** Send the current frame now (optionally excluding one connection that already received it). */
   private pushFrame(except?: string): void {
-    const { payload } = this.serializeFrame(false);
+    const { payload, includeMenus } = this.serializeFrame(false);
     this.lastFramePayload = payload;
-    this.broadcastRaw(payload, { droppable: true, except });
+    this.broadcastRaw(payload, { droppable: true, except, isFrame: true, hasMenus: includeMenus });
+  }
+
+  /** Re-sync any client that dropped an earlier frame due to transient backpressure once its buffer drains. */
+  private flushStaleClients(): void {
+    let basePayload: string | null = null;
+    let menuPayload: string | null = null;
+    for (const c of this.conns.values()) {
+      if (!c.staleFrame && !c.staleMenus) continue;
+      if (c.ws.readyState !== c.ws.OPEN) continue;
+      if ((c.ws.bufferedAmount ?? 0) > BACKPRESSURE_DROP_BYTES) continue;
+      if (c.staleMenus) {
+        menuPayload ??= JSON.stringify({ type: 'agi_frame', frame: this.buildFrame(true) });
+        if (this.sendRaw(c, menuPayload)) {
+          c.staleFrame = false;
+          c.staleMenus = false;
+        }
+      } else {
+        basePayload ??= JSON.stringify({ type: 'agi_frame', frame: this.buildFrame(false) });
+        if (this.sendRaw(c, basePayload)) {
+          c.staleFrame = false;
+        }
+      }
+    }
   }
 
   private broadcastPlayers(): void {
@@ -441,6 +489,11 @@ export class AgiSession {
         const isSpecialKey = msg.ascii === 0 || msg.ascii < 32 || msg.scan >= 59;
         if (isSpecialKey && now - c.lastKey < KEY_COOLDOWN_MS) return;
         if (isSpecialKey) c.lastKey = now;
+        const boundCtrl = this.interp.controllerForKey(msg.ascii, msg.scan);
+        if (this.conns.size > 1 && boundCtrl !== undefined && this.isDisruptiveMenuController(boundCtrl)) {
+          this.notice(c, 'That shortcut is disabled while others are playing.', 'disruptive');
+          return;
+        }
         if (this.owner === id) {
           this.interp.pressKey(msg.ascii, msg.scan);
           this.lastOwnerAct = now;
@@ -489,7 +542,7 @@ export class AgiSession {
     this.cycleDue = 0;
     this.interp.reset();
     this.interp.isMultiplayer = this.conns.size > 1;
-    if (process.env.LSL_SKIP_INTRO) this.skipIntro();
+    if (envFlag('LSL_SKIP_INTRO')) this.skipIntro();
     this.owner = this.pickMostActiveOwner();
     this.ownerSince = Date.now();
     this.lastOwnerAct = 0;
@@ -606,6 +659,8 @@ export class AgiSession {
     this.lastOwnerAct = now;
     if (this.nextClaimer?.id === c.id) this.nextClaimer = null;
     if (this.modal) {
+      this.modal.openedAt = now;
+      this.armModalTimer(this.modal);
       this.broadcast({ type: 'agi_modal', mid: this.modal.mid, modal: this.modal.modal as AgiModal, owner: this.owner });
     }
     this.pushFrame();
@@ -614,7 +669,7 @@ export class AgiSession {
 
   private say(c: Conn, raw: string): void {
     const jump = /^\/room (\d{1,2})$/.exec(raw.trim());
-    if (jump && process.env.LSL_DEV) { this.interp.requestRoom(Number(jump[1])); return; }
+    if (jump && envFlag('LSL_DEV')) { this.interp.requestRoom(Number(jump[1])); return; }
     const now = Date.now();
     if (now - c.lastChat < 300) return;
     const text = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, CHAT_MAX);
@@ -689,6 +744,7 @@ export class AgiSession {
     if (this.modal) {
       // The game clock stands still while a dialog is open, but keep the sound clock synced with real time.
       this.interp.advanceSoundClock(TICK_MS);
+      this.flushStaleClients();
       return;
     }
     this.interp.nowMs += TICK_MS;
@@ -696,7 +752,10 @@ export class AgiSession {
     if (!this.cycleGen) {
       this.cycleDue++;
       const period = Math.min(MAX_SPEED_PERIOD, Math.max(1, this.interp.vars[10]!));
-      if (this.cycleDue < period) return;
+      if (this.cycleDue < period) {
+        this.flushStaleClients();
+        return;
+      }
       this.cycleDue = 0;
       this.cycleGen = this.interp.cycle();
       this.advance(undefined);
@@ -764,11 +823,12 @@ export class AgiSession {
     for (const n of it.soundQueue.splice(0)) this.broadcast({ type: 'agi_sound', n });
     for (const e of it.effects.splice(0)) this.broadcast({ type: 'agi_shake', n: e.n });
     if (it.picVersion !== this.sentPicVersion) this.broadcastPic();
-    const { payload } = this.serializeFrame(false);
+    const { payload, includeMenus } = this.serializeFrame(false);
     if (payload !== this.lastFramePayload) {
       this.lastFramePayload = payload;
-      this.broadcastRaw(payload, { droppable: true });
+      this.broadcastRaw(payload, { droppable: true, isFrame: true, hasMenus: includeMenus });
     }
+    this.flushStaleClients();
   }
 
   // ---- avatars (non-owner players) --------------------------------------------------------------
@@ -919,14 +979,14 @@ export class AgiSession {
     return frame;
   }
 
-  private serializeFrame(forceMenus: boolean): { frame: AgiFrame; payload: string } {
+  private serializeFrame(forceMenus: boolean): { frame: AgiFrame; payload: string; includeMenus: boolean } {
     const menus = this.interp.menus.map((m) => ({ title: m.title, items: m.items.map((i) => ({ ...i })) }));
     const menuJson = JSON.stringify(menus);
     const includeMenus = forceMenus || menuJson !== this.lastMenuJson;
     if (includeMenus) this.lastMenuJson = menuJson;
     const frame = this.buildFrame(false);
     if (includeMenus) frame.menus = menus;
-    return { frame, payload: JSON.stringify({ type: 'agi_frame', frame }) };
+    return { frame, payload: JSON.stringify({ type: 'agi_frame', frame }), includeMenus };
   }
 
   /** For tests and debugging. */
